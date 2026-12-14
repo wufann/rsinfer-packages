@@ -26,7 +26,7 @@ PAGE_SIZE = 128
 ARCHITECTURES = frozenset({"DeepseekV41ForCausalLM"})
 MODEL_TYPES = frozenset({"deepseek_v41", "deepseek_v41_text"})
 WORKER_ONLY = frozenset({"models.ds1017", "layers.ds1017", "state.swa_slots", "kernels.ds1017", "kernels.tilelang",
-                         "kernels.deepinfer", "state.expert_placement", "policies.eplb"})
+                         "kernels.deepinfer", "kernels.aiter", "state.expert_placement", "policies.eplb"})
 """Worker units of this family alone: a worker serving another family does not load them."""
 WORKER_ENV = {"CUDA_SCALE_LAUNCH_QUEUES": "4x"}
 """The workers' environment, as DeepInfer sets it before CUDA starts (deepinfer/__init__.py): room for
@@ -43,7 +43,7 @@ def add_arguments(group: argparse._ArgumentGroup) -> None:
     group.add_argument("--yoco-mask", action="store_true",
                        help="Validate bounded replay with full query rows and the same visibility mask.")
     group.add_argument("--ds-backend", default="auto", help="dsv4.backend: the layers' kernels (auto, reference, "
-                       "tilelang, deepinfer)")
+                       "tilelang, deepinfer, aiter)")
 
 
 def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[str, Any]:

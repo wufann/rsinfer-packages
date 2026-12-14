@@ -1,6 +1,6 @@
 [package]
 name = "ds1017"
-version = "0.1.0"
+version = "0.2.0"
 category = "model"
 description = "DeepSeek-V4.1 (DS1017) compressed-KV, sliding-window, Engram, FP8/FP4 MoE model with EP and EPLB."
 tags = ["deepseek", "ds1017", "dsv4", "moe", "fp4", "fp8", "engram", "swa", "yoco"]
@@ -8,7 +8,7 @@ tags = ["deepseek", "ds1017", "dsv4", "moe", "fp4", "fp8", "engram", "swa", "yoc
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
-devices = ["cpu", "cuda"]
+devices = ["cpu", "cuda", "rocm"]
 archs = []
 python_packages = []
 
@@ -22,7 +22,7 @@ packages = ["state-kv-paged", "state-swa-slots", "state-expert-placement", "laye
 capabilities = ["policy.order@1", "policy.compose@1", "policy.rebalance@1", "op.pack.base@1", "op.pack.ds1017@1"]
 
 [recommends]
-packages = ["kernels-tilelang", "kernels-deepinfer"]
+packages = ["kernels-tilelang", "kernels-deepinfer", "kernels-aiter"]
 
 [entry]
 units_root = "units"
@@ -33,4 +33,4 @@ pytest = ["tests/test_ds1017.py"]
 
 [adapt]
 design = "DESIGN.md"
-notes = "DS1017 runs on CPU/CUDA via kernels-ds1017 reference ops and accelerates automatically when kernels-tilelang or kernels-deepinfer (SM100) are installed."
+notes = "DS1017 runs on CPU/CUDA/ROCm via kernels-ds1017 reference ops and accelerates automatically when kernels-tilelang or kernels-deepinfer (SM100), or kernels-aiter (MI355X gfx950), are installed."

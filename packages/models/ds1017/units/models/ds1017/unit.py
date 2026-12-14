@@ -69,7 +69,8 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0) -> list[WeightDecl]:
         return WeightDecl(name, shape, fmt)
 
     out = [w("embed.weight", cfg.vocab_size, dim), w("head.weight", cfg.vocab_size, dim, fmt="f32"), w("norm.weight", dim),
-           # 0: the expert stacks' rows are in the checkpoint's order; 1: in the fused MoE kernel's.
+           # The expert stacks' layout: 0, the checkpoint's; 1, the fused MoE kernel's; 2, aiter's
+           # (``formats.*_LAYOUT``).
            w("experts.layout", 1, fmt="u8"),
            # The expert each slot of each layer holds, over all ranks: as loaded, the checkpoint's
            # order (``expert.placement@1``'s initial layout); EPLB writes it when it moves the rows.
@@ -368,16 +369,22 @@ class DeepseekV41ForCausalLM:
         if self._cached[0] != key:
             views = [v.buffers() for v in self._views]
             self._cached = (key, views)
-            # The expert stacks' rows in the order the routed experts' kernel reads them: a row
-            # permutation in place, undone when another backend's kernel reads them again.
-            marker, mega = views[-1]["experts.layout"], self.layers.mega_experts()
-            if bool(int(marker[0])) != mega:
+            # The expert stacks in the layout the routed experts' kernel reads them in: a permutation
+            # in place, undone (back to the checkpoint's) when another backend's kernel reads them.
+            marker, want = views[-1]["experts.layout"], self.layers.experts_layout()
+            have = int(marker[0])
+            if have != want:
                 for layer in views[:-1]:
-                    formats.expert_layout(*(layer[f"ffn.experts.{m}.{part}"] for m in ("w13", "w2")
-                                            for part in ("weight", "packed")), mega=mega)
-                    formats.shared_layout(layer["ffn.shared_experts.w13.weight"], layer["ffn.shared_experts.w13.packed"],
-                                          layer["ffn.shared_experts.w2.packed"], mega=mega)
-                marker.fill_(int(mega))
+                    stack = [layer[f"ffn.experts.{m}.{part}"] for m in ("w13", "w2") for part in ("weight", "packed")]
+                    shared = (layer["ffn.shared_experts.w13.weight"], layer["ffn.shared_experts.w13.packed"],
+                              layer["ffn.shared_experts.w2.packed"])
+                    for layout, to in ((have, False), (want, True)):
+                        if layout == formats.MEGA_LAYOUT:
+                            formats.expert_layout(*stack, mega=to)
+                            formats.shared_layout(*shared, mega=to)
+                        elif layout == formats.AITER_LAYOUT:
+                            formats.aiter_expert_layout(*stack, aiter=to)
+                marker.fill_(want)
             # Where the experts are, as kept with the weights: the checkpoint's order where they were
             # loaded, where EPLB moved them otherwise (a reload of this unit keeps the weights).
             self.placement.start(self.cfg.num_hidden_layers, self.cfg.n_routed_experts,

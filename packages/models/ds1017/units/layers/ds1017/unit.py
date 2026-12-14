@@ -68,6 +68,8 @@ DEFINITIONS = ("ds.linear@1", "ds.rms_norm@1", "ds.transform@1", "ds.store_cache
 
 MEGA = frozenset({"deepinfer.ds.moe@1"})
 """Solutions that read the expert stacks in the fused MoE kernel's row order (``formats.expert_layout``)."""
+AITER = frozenset({"aiter.ds.moe@1"})
+"""Solutions that read the expert stacks in aiter's MXFP4 MoE layout (``formats.aiter_expert_layout``)."""
 
 Weights = Mapping[str, torch.Tensor]
 
@@ -554,18 +556,26 @@ class Layers:
         self._warm_prefill()
         return self.chosen
 
-    def mega_experts(self) -> bool:
-        """Whether the routed experts' kernel reads the expert stacks in the fused MoE kernel's row
-        order: the model lays them out so (``formats.expert_layout``). One answer for every step."""
+    def experts_layout(self) -> int:
+        """The layout the routed experts' kernel reads the expert stacks in, which the model lays them
+        out in: ``formats.CHECKPOINT_LAYOUT``, ``MEGA_LAYOUT`` (``formats.expert_layout``) or
+        ``AITER_LAYOUT`` (``formats.aiter_expert_layout``). One answer for every step."""
         if not self.chosen:
             raise RuntimeError("the layers' kernels are not resolved yet (core.plan does it at start)")
-        answers = {solution.split(" ")[0] in MEGA for table in self.chosen.values()
-                   for definition, solution in table.items() if definition == "ds.moe@1" and solution}
+        answers = {formats.MEGA_LAYOUT if name in MEGA else formats.AITER_LAYOUT if name in AITER
+                   else formats.CHECKPOINT_LAYOUT
+                   for table in self.chosen.values() for definition, solution in table.items()
+                   if definition == "ds.moe@1" and solution and (name := solution.split(" ")[0])}
         if len(answers) > 1:
             raise ValueError("the routed experts' kernels of prefill and decode steps read the experts' weights "
-                             "in different row orders: give both the same backend (dsv4.prefill_backend, "
+                             "in different layouts: give both the same backend (dsv4.prefill_backend, "
                              "dsv4.decode_backend)")
-        return answers == {True}
+        return answers.pop() if answers else formats.CHECKPOINT_LAYOUT
+
+    def mega_experts(self) -> bool:
+        """Whether the routed experts' kernel reads the expert stacks in the fused MoE kernel's row
+        order: the model lays them out so (``formats.expert_layout``)."""
+        return self.experts_layout() == formats.MEGA_LAYOUT
 
     def definitions(self) -> tuple[str, ...]:
         """What a step calls: ``DEFINITIONS``, and among ranks that share the Engram tables the
@@ -1209,8 +1219,11 @@ class Layers:
         if self.group.size == 1:
             ids = self.step["hashes"][:, index]
         elif not self.engram_staged.get(self.table, False):
-            assert self.fetched is not None
-            held, scales = self.fetched[0][:, index], self.fetched[1][:, index]
+            # A forward recorded into a bucket's graph reads the bucket's fixed rows, which ``fetch``
+            # fills before every replay (core.plan fetches before the eager warm-up, not the capture).
+            fetched = self.fetched if self.fetched is not None else self.fetched_fixed.get(self.bucket)
+            assert fetched is not None
+            held, scales = fetched[0][:, index], fetched[1][:, index]
         out = self.k("ds.engram@1")(index, x, held, scales, ids, w["engram.embed.weight"], w["engram.embed.scale"],
                                      w["engram.wkv.weight"], w["engram.wkv.scale"], w["engram.wkv.packed"],
                                      w["engram.q_weight"], w["engram.k_weight"], cfg.rms_norm_eps, True)
