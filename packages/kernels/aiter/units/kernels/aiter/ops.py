@@ -67,9 +67,10 @@ from kernels.rocm.common import sparse_attn_torch
 from kernels.rocm.reduce import Counted
 
 
-def gemm_fp8(q: torch.Tensor, s: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+def gemm_fp8(q: torch.Tensor, s: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
+             packed: torch.Tensor | None = None) -> torch.Tensor:
     """The dense MXFP8 GEMM (``Backend.gemm``): aiter's block-scaled A8W8 GEMM on the checkpoint's FP8
-    weight and its 32 x 32 ue8m0 scales as they are, bf16 ``[M, N]``."""
+    weight and its 32 x 32 ue8m0 scales as they are, bf16 ``[M, N]``. ``packed`` is not read."""
     return gemm_a8w8_blockscale(q, weight.view(torch.float8_e4m3fn), s, scale.view(torch.uint8), dtype=torch.bfloat16)
 
 
@@ -117,14 +118,15 @@ class AiterMoE:
     def __call__(self, x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor, w13: torch.Tensor,
                  p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor, limit: float,
                  expert_mask: torch.Tensor | None = None, num_local_tokens: torch.Tensor | None = None,
-                 scales: torch.Tensor | None = None) -> torch.Tensor:
+                 scales: torch.Tensor | None = None, expected: int | None = None) -> torch.Tensor:
         """The routed experts' weighted sum on aiter's MXFP4 MoE, bf16 ``[tokens, dim]`` (``x`` bf16, or
         already MXFP8: e4m3 with ``scales``, its e8m0 exponents per 32 values, as aiter's per_1x32
         quantizer gives them, which the MoE then reads as they are): ``ids`` ``[tokens, k]`` the slots
         that run each choice, the stacks in aiter's layout (``formats.aiter_expert_layout``), whose packed
         scales hold the shuffled ue8m0 scales of ``[rows, K / 32]``; ``expert_mask``: the slots of all
         ranks, 1 for this rank's (the stacks hold those only); ``num_local_tokens``: how many of the rows
-        are tokens (a device tensor; the rest of a fixed-size buffer is not read)."""
+        are tokens (a device tensor; the rest of a fixed-size buffer is not read). ``expected`` is not
+        read: aiter picks its kernels by the rows."""
         if x.shape[0] == 0:
             return x.new_zeros(x.shape, dtype=torch.bfloat16)
         experts = w13.shape[0]

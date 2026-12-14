@@ -72,6 +72,9 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0) -> list[WeightDecl]:
            # The expert stacks' layout: 0, the checkpoint's; 1, the fused MoE kernel's; 2, aiter's
            # (``formats.*_LAYOUT``).
            w("experts.layout", 1, fmt="u8"),
+           # The dense FP8 weights' layout: 0, the checkpoint's; 1, preshuffled for FlyDSL's GEMM
+           # (``formats.*_DENSE``).
+           w("dense.layout", 1, fmt="u8"),
            # The expert each slot of each layer holds, over all ranks: as loaded, the checkpoint's
            # order (``expert.placement@1``'s initial layout); EPLB writes it when it moves the rows.
            w("experts.placed", cfg.num_hidden_layers, slots or experts, fmt="i32")]
@@ -322,9 +325,10 @@ class DeepseekV41ForCausalLM:
             if packed is not None:
                 packed.copy_(formats.pack_scales(formats.block_rows(param, packed.shape[1])))
                 loaded.add(name[:-len("scale")] + "packed")
-        if "experts.layout" in params_dict:  # as read: the checkpoint's row order
-            params_dict["experts.layout"].zero_()
-            loaded.add("experts.layout")
+        for marker in ("experts.layout", "dense.layout"):  # as read: the checkpoint's layouts
+            if marker in params_dict:
+                params_dict[marker].zero_()
+                loaded.add(marker)
         if "experts.placed" in params_dict:  # as read: every slot holds the expert the order puts there
             params_dict["experts.placed"].copy_(torch.tensor(self.order, dtype=torch.int32).expand(
                 self.cfg.num_hidden_layers, -1))
@@ -373,6 +377,15 @@ class DeepseekV41ForCausalLM:
             # in place, undone (back to the checkpoint's) when another backend's kernel reads them.
             marker, want = views[-1]["experts.layout"], self.layers.experts_layout()
             have = int(marker[0])
+            # The dense FP8 weights likewise (``formats.dense_preshuffle``), back to the checkpoint's
+            # before the expert stacks move (the fused MoE kernel's order moves the shared expert's rows).
+            dense_marker, dense_want = views[-1]["dense.layout"], self.layers.dense_layout()
+            if dense_want == formats.PRESHUFFLED_DENSE and want == formats.MEGA_LAYOUT:
+                raise ValueError("the dense weights preshuffled with the experts in the fused MoE kernel's order: "
+                                 "give the layers one backend")
+            if int(dense_marker[0]) != formats.CHECKPOINT_DENSE and (int(dense_marker[0]) != dense_want or have != want):
+                self._dense_layout(views[:-1], to=False)
+                dense_marker.fill_(formats.CHECKPOINT_DENSE)
             if have != want:
                 for layer in views[:-1]:
                     stack = [layer[f"ffn.experts.{m}.{part}"] for m in ("w13", "w2") for part in ("weight", "packed")]
@@ -385,6 +398,9 @@ class DeepseekV41ForCausalLM:
                         elif layout == formats.AITER_LAYOUT:
                             formats.aiter_expert_layout(*stack, aiter=to)
                 marker.fill_(want)
+            if int(dense_marker[0]) != dense_want:
+                self._dense_layout(views[:-1], to=True)
+                dense_marker.fill_(dense_want)
             # Where the experts are, as kept with the weights: the checkpoint's order where they were
             # loaded, where EPLB moved them otherwise (a reload of this unit keeps the weights).
             self.placement.start(self.cfg.num_hidden_layers, self.cfg.n_routed_experts,
@@ -392,6 +408,15 @@ class DeepseekV41ForCausalLM:
                                                 for part in ("weight", "packed")],
                                  views[0]["ffn.gate.weight"].device, views[-1]["experts.placed"])
         return self._cached[1]
+
+    @staticmethod
+    def _dense_layout(layers: list[Mapping[str, torch.Tensor]], to: bool) -> None:
+        """Every dense FP8 weight of ``layers`` (a weight with its block scales and packed ones) to the
+        preshuffled layout (``to``) or back to the checkpoint's."""
+        for layer in layers:
+            for name in [n[:-len("packed")] for n in layer if n.endswith(".packed")]:
+                if name + "scale" in layer:
+                    formats.dense_preshuffle(layer[name + "weight"], layer[name + "scale"], layer[name + "packed"], to)
 
     # -------------------------------------------------------------- forward
 

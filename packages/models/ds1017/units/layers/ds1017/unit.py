@@ -68,8 +68,12 @@ DEFINITIONS = ("ds.linear@1", "ds.rms_norm@1", "ds.transform@1", "ds.store_cache
 
 MEGA = frozenset({"deepinfer.ds.moe@1"})
 """Solutions that read the expert stacks in the fused MoE kernel's row order (``formats.expert_layout``)."""
-AITER = frozenset({"aiter.ds.moe@1"})
+AITER = frozenset({"aiter.ds.moe@1", "flydsl.ds.moe@1"})
 """Solutions that read the expert stacks in aiter's MXFP4 MoE layout (``formats.aiter_expert_layout``)."""
+DENSE_READERS = frozenset({"ds.attn_qkv@1", "ds.cache_attn_out@1", "ds.sparse_attn_out@1", "ds.moe@1", "ds.engram@1"})
+"""The definitions that take dense FP8 weights (with their scales and packed scales)."""
+PRESHUFFLED = "flydsl."
+"""The backend whose solutions read the dense FP8 weights preshuffled (``formats.dense_preshuffle``)."""
 
 Weights = Mapping[str, torch.Tensor]
 
@@ -571,6 +575,20 @@ class Layers:
                              "in different layouts: give both the same backend (dsv4.prefill_backend, "
                              "dsv4.decode_backend)")
         return answers.pop() if answers else formats.CHECKPOINT_LAYOUT
+
+    def dense_layout(self) -> int:
+        """The layout the kernels that take dense FP8 weights read them in, which the model lays them out
+        in: ``formats.CHECKPOINT_DENSE`` or ``PRESHUFFLED_DENSE`` (``formats.dense_preshuffle``). One
+        answer for every step and every such definition."""
+        if not self.chosen:
+            raise RuntimeError("the layers' kernels are not resolved yet (core.plan does it at start)")
+        answers = {formats.PRESHUFFLED_DENSE if solution.startswith(PRESHUFFLED) else formats.CHECKPOINT_DENSE
+                   for table in self.chosen.values() for definition, solution in table.items()
+                   if definition in DENSE_READERS and solution}
+        if len(answers) > 1:
+            raise ValueError("the kernels that read the dense FP8 weights read them in different layouts: give "
+                             "the layers one backend (dsv4.backend) or none that preshuffles them (flydsl)")
+        return answers.pop() if answers else formats.CHECKPOINT_DENSE
 
     def mega_experts(self) -> bool:
         """Whether the routed experts' kernel reads the expert stacks in the fused MoE kernel's row

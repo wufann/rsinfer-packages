@@ -1,19 +1,22 @@
 """A DS 1017 backend on AMD GPUs from five library kernels: everything the backends ``aiter`` and
 ``flydsl`` do alike, written once, with what they call differently passed in.
 
-- ``gemm(q, s, weight, scale)``: the dense MXFP8 GEMM, ``q`` e4m3 ``[M, K]`` and ``s`` its ue8m0 bytes
-  ``[M, K / 32]`` (``common.quant_fp8``), the weight's FP8 bytes ``[N, K]`` as the model lays them out for
-  this backend with their 32 x 32 ue8m0 scales ``[N / 32, K / 32]``; bf16 ``[M, N]``.
+- ``gemm(q, s, weight, scale, packed)``: the dense MXFP8 GEMM, ``q`` e4m3 ``[M, K]`` and ``s`` its ue8m0
+  bytes ``[M, K / 32]`` (``common.quant_fp8``), the weight's FP8 bytes ``[N, K]`` as the model lays them out
+  for this backend with their 32 x 32 ue8m0 scales ``[N / 32, K / 32]`` and the bytes the model keeps
+  beside them (``packed``: DeepGEMM's packed scales, or one row of scales per weight row where the
+  weights are preshuffled, ``formats.dense_preshuffle``); bf16 ``[M, N]``.
 - ``sparse_attn(q, source, idx, sink, scale)``: a prefill's attention over the keys it loaded
   (``compose``'s ``sparse_attn``), ``[tokens, heads, dim]``.
 - ``hc_seam``: the delayed mHC seam with the arguments and returns of aiter's Triton
   ``mhc_fused_post_pre_delayed_rmsnorm`` (four copies of the stream).
 - ``mxfp8(x)``: ``x`` bf16 ``[M, K]`` (M > 0) as e4m3 ``[M, K]`` and its e8m0 exponents per 32
   ``[M, K / 32]``, the format MoRI carries and the routed experts read.
-- ``experts(x, weights, ids, w13, p13, w2, p2, limit, expert_mask, num_local_tokens, scales)``: the
-  routed experts' weighted sum, bf16 ``[rows, dim]``, on the stacks as the model lays them out for this
-  backend; ``x`` bf16, or MXFP8 with ``scales``; ``expert_mask`` the slots of all ranks, 1 for this
-  rank's; ``num_local_tokens`` how many rows of a fixed-size buffer hold tokens (on the device).
+- ``experts(x, weights, ids, w13, p13, w2, p2, limit, expert_mask, num_local_tokens, scales, expected)``:
+  the routed experts' weighted sum, bf16 ``[rows, dim]``, on the stacks as the model lays them out for
+  this backend; ``x`` bf16, or MXFP8 with ``scales``; ``expert_mask`` the slots of all ranks, 1 for this
+  rank's; ``num_local_tokens`` how many rows of a fixed-size buffer hold tokens (on the device);
+  ``expected`` about how many that may be, as the host knows it (a hint for the kernels' tiles).
 """
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
 
@@ -28,7 +31,7 @@ from kernels import ds1017_compose as compose
 from kernels.rocm import common, indexer
 from kernels.rocm.common import BLOCK, rows_of
 
-Gemm = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+Gemm = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 
 PURE = ("fake_quant_fp8", "fake_quant_fp4", "linear", "grouped_linear", "index_score", "rms_norm", "top", "silu",
         "pool", "engram_gate", "hc_mixes", "hc_pre", "hc_post", "moe_gate", "cache_attn", "store_cache",
@@ -64,14 +67,16 @@ class Backend:
     def linear_fp8(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
                    packed: torch.Tensor | None = None) -> torch.Tensor:
         """``x @ weight.T`` with ``x`` quantized to FP8 per 32 (``common.quant_fp8``, the reference's
-        rounding) and the checkpoint's FP8 ``weight`` with its ue8m0 32 x 32 block scales, in ``x``'s
-        dtype, on ``gemm``. ``packed`` (the scales as DeepGEMM reads them) is not used."""
+        rounding) and the FP8 ``weight`` with its ue8m0 32 x 32 block scales and ``packed``, in ``x``'s
+        dtype, on ``gemm``."""
         rows = rows_of(x)
         n = weight.shape[0]
         if rows.shape[0] == 0:
             return x.new_empty((*x.shape[:-1], n))
         q, s = common.quant_fp8(rows)
-        return self.gemm(q, s, weight, scale).view(*x.shape[:-1], n).to(x.dtype)
+        if packed is None:
+            raise ValueError("the dense FP8 GEMM takes the weight's packed scales too")
+        return self.gemm(q, s, weight, scale, packed).view(*x.shape[:-1], n).to(x.dtype)
 
     def attn_qkv(self, x: torch.Tensor, wq_a: torch.Tensor, sq_a: torch.Tensor, pq_a: torch.Tensor,
                  wkv: torch.Tensor, skv: torch.Tensor, pkv: torch.Tensor, q_norm: torch.Tensor, eps: float,
@@ -85,11 +90,12 @@ class Backend:
             return compose.attn_qkv(self.pieces, x, wq_a, sq_a, pq_a, wkv, skv, pkv, q_norm, eps, wq_b, sq_b, pq_b,
                                     iwq_b, isq_b, ipq_b, heads, head_dim)
         q8, s8 = common.quant_fp8(rows)
-        qr = self.gemm(q8, s8, wq_a, sq_a)
-        kv = self.gemm(q8, s8, wkv, skv)
+        qr = self.gemm(q8, s8, wq_a, sq_a, pq_a)
+        kv = self.gemm(q8, s8, wkv, skv, pkv)
         r8, rs8 = common.rms_quant(qr, q_norm, eps)
-        q = self.gemm(r8, rs8, wq_b, sq_b).unflatten(-1, (heads, head_dim))
-        iq = self.gemm(r8, rs8, iwq_b, isq_b) if iwq_b is not None and isq_b is not None else None
+        q = self.gemm(r8, rs8, wq_b, sq_b, pq_b).unflatten(-1, (heads, head_dim))
+        iq = (self.gemm(r8, rs8, iwq_b, isq_b, ipq_b)
+              if iwq_b is not None and isq_b is not None and ipq_b is not None else None)
         return q, kv, iq
 
     def shared_expert(self, x: torch.Tensor, w13: torch.Tensor, s13: torch.Tensor, p13: torch.Tensor,
@@ -101,8 +107,8 @@ class Backend:
         if rows.shape[0] == 0 or rows.dtype != torch.bfloat16 or w13.shape[0] % 64:
             return compose.shared_expert(self.pieces, x, w13, s13, p13, w2, s2, p2, limit)
         q, s = common.quant_fp8(rows)
-        aq, as_ = common.swiglu_quant(self.gemm(q, s, w13, s13), limit)
-        return self.gemm(aq, as_, w2, s2).view(*x.shape[:-1], w2.shape[0]).to(x.dtype)
+        aq, as_ = common.swiglu_quant(self.gemm(q, s, w13, s13, p13), limit)
+        return self.gemm(aq, as_, w2, s2, p2).view(*x.shape[:-1], w2.shape[0]).to(x.dtype)
 
     def attn_out(self, o: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int, groups: int,
                  wo_a: torch.Tensor, wo_b: torch.Tensor, so_b: torch.Tensor, po_b: torch.Tensor) -> torch.Tensor:
@@ -119,7 +125,7 @@ class Backend:
         if y.stride(-1) != 1 or y.shape[-1] % BLOCK:
             y = y.contiguous()
         q, s = common.quant_fp8(y)
-        return self.gemm(q, s, wo_b, so_b).to(o.dtype)
+        return self.gemm(q, s, wo_b, so_b, po_b).to(o.dtype)
 
     def cache_attn_out(self, q: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int,
                        window: torch.Tensor, window_idx: torch.Tensor, latents: torch.Tensor | None,
@@ -168,7 +174,7 @@ class Backend:
         """On one rank: slot ``i`` holds expert ``i``. Its shapes do not follow the values: a graph records it."""
         if x.shape[0] == 0:
             return x.new_zeros(x.shape, dtype=torch.float32)
-        return self.experts(x, weights, indices, w13, p13, w2, p2, limit).float()
+        return self.experts(x, weights, indices, w13, p13, w2, p2, limit, expected=x.shape[0]).float()
 
     def rope(self, x: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int,
              inverse: bool = False) -> torch.Tensor:
@@ -296,7 +302,8 @@ class MoriEP:
             xq = torch.empty((0, x.shape[1]), dtype=torch.float8_e4m3fn, device=x.device)
             xs = torch.empty((0, x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device)
         rx, rw, rs, rids, count = op.dispatch(xq, weights.float().contiguous(), xs, at)
-        out = self.backend.experts(rx, rw, rids, w13, p13, w2, p2, limit, self._mask, count, rs)
+        out = self.backend.experts(rx, rw, rids, w13, p13, w2, p2, limit, self._mask, count, rs,
+                                   x.shape[0] * group.size)
         return op.combine(out, None, at)[0][:x.shape[0]]
 
     def moe(self, group: Any, x: torch.Tensor, gate_weight: torch.Tensor, gate_bias: torch.Tensor,

@@ -20,7 +20,9 @@ which a page keeps in two sections, every key's values and then every key's scal
 The layout a GEMM kernel reads its weight's scales in (``pack_scales``; DeepGEMM's on SM 10.0, which
 DeepInfer keeps beside each weight): one scale per row and 32 values, four ue8m0 exponents to an
 int32, column-major. The model keeps the FP8 weights' block scales in it beside the checkpoint's, and
-the experts' scales in it only.
+the experts' scales in it only. For backends that read other layouts the model lays the weights out
+again in place: the expert stacks (``expert_layout``, ``aiter_expert_layout``) and the dense FP8
+weights (``dense_preshuffle``).
 """
 
 from __future__ import annotations
@@ -237,6 +239,40 @@ def aiter_expert_layout(w13: torch.Tensor, p13: torch.Tensor, w2: torch.Tensor, 
 def block_rows(scale: torch.Tensor, n: int) -> torch.Tensor:
     """An FP8 weight's 32 x 32 block scales ``[N / 32, K / 32]`` as one row of scales per weight row."""
     return scale.repeat_interleave(BLOCK, dim=-2)[..., :n, :]
+
+
+CHECKPOINT_DENSE, PRESHUFFLED_DENSE = 0, 1
+"""The layouts of the dense FP8 weights (``dense.layout`` in the weights): the checkpoint's bytes with
+DeepGEMM's packed scales beside them; the preshuffled bytes FlyDSL's MXFP8 GEMM reads, with the scales
+one row per weight row (``dense_preshuffle``)."""
+
+
+def preshuffle_fits(n: int, k: int) -> bool:
+    """Whether an FP8 weight ``[n, k]`` takes the preshuffled layout: whole 16 x 32 tiles, and as many
+    bytes in a scale per row and 32 values as ``pack_scales`` has."""
+    return n % 16 == 0 and k % (4 * BLOCK) == 0
+
+
+def dense_preshuffle(weight: torch.Tensor, scale: torch.Tensor, packed: torch.Tensor, to: bool) -> None:
+    """An FP8 weight ``[N, K]`` in place, from the checkpoint's layout to the one FlyDSL's MXFP8 GEMM
+    reads (``to``) or back; a weight that does not fit (``preshuffle_fits``) stays as it is. The weight's
+    bytes in aiter's ``shuffle_weight(w, (16, 16))`` order (16 rows by 32 bytes as 2 x 16 x 16), and
+    ``packed`` (as many bytes) the block scales one row per weight row ``[N, K / 32]`` (``block_rows``);
+    back, ``pack_scales`` of the same. ``scale`` is read only."""
+    n, k = weight.shape
+    if not preshuffle_fits(n, k):
+        return
+    if to:
+        weight.copy_(weight.view(n // 16, 16, k // 32, 2, 16).permute(0, 2, 3, 1, 4).reshape(n, k))
+        packed.view(-1).copy_(block_rows(scale, n).reshape(-1))
+    else:
+        weight.copy_(weight.view(n // 16, k // 32, 2, 16, 16).permute(0, 3, 1, 2, 4).reshape(n, k))
+        packed.copy_(pack_scales(block_rows(scale, n)))
+
+
+def row_scales(packed: torch.Tensor, n: int, k: int) -> torch.Tensor:
+    """A preshuffled weight's scales (``dense_preshuffle``) as the ``[n, k / 32]`` bytes they hold."""
+    return packed.view(-1).view(n, k // BLOCK)
 
 
 def rope_table(dim: int, positions: int, original: int, base: float, factor: float, beta_fast: int,

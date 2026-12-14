@@ -22,7 +22,7 @@ from kernels import ds1017_formats as formats
 from models.ds1017_config import DSConfig, engram_layout
 from _worker_support import Driver, Worker
 
-_OPTIONAL_DS_KERNELS = ("kernels.tilelang", "kernels.deepinfer", "kernels.aiter")
+_OPTIONAL_DS_KERNELS = ("kernels.tilelang", "kernels.deepinfer", "kernels.aiter", "kernels.flydsl")
 DS_UNITS = (
     "core.kernels", "kernels.reference", "kernels.ds1017",
     *(u for u in _OPTIONAL_DS_KERNELS if (ENGINE / Path(*u.split(".")) / "unit.toml").is_file()),

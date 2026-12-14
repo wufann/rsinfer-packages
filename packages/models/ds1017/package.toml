@@ -22,7 +22,7 @@ packages = ["state-kv-paged", "state-swa-slots", "state-expert-placement", "laye
 capabilities = ["policy.order@1", "policy.compose@1", "policy.rebalance@1", "op.pack.base@1", "op.pack.ds1017@1"]
 
 [recommends]
-packages = ["kernels-tilelang", "kernels-deepinfer", "kernels-aiter"]
+packages = ["kernels-tilelang", "kernels-deepinfer", "kernels-aiter", "kernels-flydsl"]
 
 [entry]
 units_root = "units"
@@ -33,4 +33,4 @@ pytest = ["tests/test_ds1017.py"]
 
 [adapt]
 design = "DESIGN.md"
-notes = "DS1017 runs on CPU/CUDA/ROCm via kernels-ds1017 reference ops and accelerates automatically when kernels-tilelang or kernels-deepinfer (SM100), or kernels-aiter (MI355X gfx950), are installed."
+notes = "DS1017 runs on CPU/CUDA/ROCm via kernels-ds1017 reference ops and accelerates automatically when kernels-tilelang or kernels-deepinfer (SM100), or kernels-aiter / kernels-flydsl (MI355X gfx950), are installed."

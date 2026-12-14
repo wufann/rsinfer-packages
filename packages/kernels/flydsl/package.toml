@@ -1,0 +1,31 @@
+[package]
+name = "kernels-flydsl"
+version = "0.1.0"
+category = "kernel"
+description = "AMD MI355X (gfx950) op pack for DeepSeek-V4.1 on FlyDSL kernels: MXFP8 preshuffled GEMM, A8W4 MoE (sorting, scale sort, fused-quant stage 1, per-slot stage 2), mega mHC seam, MXFP8 quantizer, sparse MLA prefill; MoRI expert-parallel dispatch/combine; Gluon decode attention and Triton glue from kernels-rocm."
+tags = ["kernels", "flydsl", "mori", "rocm", "gfx950", "mi355x", "fp4", "fp8", "ds1017"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["rocm"]
+archs = ["gfx950"]
+python_packages = ["flydsl", "aiter", "mori", "triton"]
+
+[provides]
+services = []
+capabilities = ["op.pack.flydsl@1"]
+
+[requires]
+packages = ["kernels-ds1017", "kernels-rocm"]
+capabilities = ["model.ds1017@1"]
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_kernels_flydsl.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "Tuned on MI355X / MI350X (gfx950, ROCm 7, FlyDSL 0.5 as shipped in aiter under lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x). FlyDSL compiles per arch: other CDNA archs need the arch's MFMA paths in the GEMM, MoE and mHC kernels (`rsinfer pkg adapt kernels-flydsl --device rocm --arch gfx942`)."

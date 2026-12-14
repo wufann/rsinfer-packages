@@ -1,0 +1,227 @@
+"""The DS 1017 definitions on AMD GPUs with FlyDSL kernels: the compositions of ``kernels.rocm`` (which
+the backend ``aiter`` runs too) with the five library kernels they take from FlyDSL here.
+
+- ``gemm_fp8`` (the dense MXFP8 GEMM): FlyDSL's preshuffled MXFP8 GEMM (``run_gemm_a8w8_mxfp8``, gfx950)
+  on the weight as the model lays it out for this backend (``formats.dense_preshuffle``: the bytes in
+  16 x 32 tiles, the 32 x 32 block scales one row per weight row in the packed scales' bytes). The
+  activation is quantized as for the backend ``aiter`` (``common.quant_fp8``). Each of DS 1017's
+  shapes runs the kernel tuned for its rows (``GEMM_TILES``); untuned ones FlyDSL's own pick, whose
+  products are aiter's ``gemm_a8w8_blockscale``'s bit for bit.
+- ``FlyMoE`` (the routed experts, under MoRI too): aiter's A8W4 MoE pipeline on its FlyDSL kernels
+  alone, which ``aiter.fused_moe`` runs between HIP and assembly ones: FlyDSL's sorting, its E8M0 scale
+  sort for the MXFP8 tokens, the first stage (gate and up interleaved, SiLU with the SwiGLU limit) that
+  quantizes its output to MXFP8 itself, the second stage writing each choice's weighted output, and the
+  count-bounded sum of ``kernels.rocm.reduce``. The expert stacks are aiter's layout
+  (``formats.aiter_expert_layout``). Against ``aiter.fused_moe`` it rounds the hidden values to FP8
+  with another scale (the first stage's quantizer takes the power of two over amax / 240 where aiter's
+  takes it over amax / 448): 1.7% of the routed sum apart, both 2.6% from the exact sum (layer 36's
+  weights; RSInfer doc/rsi/2026-12-14-flydsl-backend.md).
+- ``mhc_seam`` (the delayed mHC seam): FlyDSL's mega mHC (``flydsl_mega_mhc``), one kernel, the
+  arguments of aiter's Triton seam. A graph records it after an eager call on the capture stream
+  (``core.plan``'s warm-up), which sizes its split-K scratch and packs ``fn``.
+- ``mxfp8`` (MoRI's dispatch format): FlyDSL's per-32 quantizer, aiter's ``per_1x32`` bit for bit.
+- ``sparse_attn`` (a prefill's attention over the keys it loaded): ``sparse_mla``, a FlyDSL kernel of this
+  package that reads each token's key list as it is (the -1 in it skipped in the kernel), where aiter's
+  ``mla_sparse_prefill`` wants it compacted into CSR first.
+"""
+# pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false
+# pyright: reportUnknownArgumentType=false, reportAttributeAccessIssue=false, reportCallIssue=false
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import NamedTuple
+
+import torch
+from aiter.ops.flydsl import moe_kernels
+from aiter.ops.flydsl.gemm_a8w8_mxfp8 import run_gemm_a8w8_mxfp8
+from aiter.ops.flydsl.kernels.mega_moe.quant import mxfp4_moe_scale_sort, per_1x32_mx_quant
+from aiter.ops.flydsl.kernels.moe_sorting_kernel import moe_sorting_flydsl, moe_sorting_get_workspace_size
+from aiter.ops.flydsl.mega_mhc_kernels import flydsl_mega_mhc
+
+from kernels import ds1017_formats as formats
+from kernels.flydsl import sparse_mla
+from kernels.rocm.backend import Backend
+from kernels.rocm.reduce import reduce_rows
+
+E8M0 = torch.float8_e8m0fnu
+FP4 = torch.float4_e2m1fn_x2
+
+
+GEMM_TILES: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] = MappingProxyType({
+    # (N, K): (most rows, FlyDSL's kernel name less "flydsl_mxpsh_"), ... The fastest that is deterministic,
+    # measured on MI355X with the weights out of the caches (kernels-flydsl DESIGN.md, "Tuning").
+    (512, 5120): ((8, "16x16x512_F8_F8_B16_w0_x0_sk1_pf_nt"), (32, "32x16x512_F8_F8_B16_w4_x4_sk5_fsk_pf_nt"),
+                  (128, "64x32x512_F8_F8_B16_w0_x4_sk5_fsk_pf"), (512, "64x32x512_F8_F8_B16_w4_x4_sk2_fsk_pf"),
+                  (2048, "64x64x512_F8_F8_B16_w2_x4_sk1_pf")),
+    (1280, 5120): ((8, "16x16x512_F8_F8_B16_w0_x0_sk1_pf_nt"), (32, "32x32x512_F8_F8_B16_w4_x0_sk5_fsk_pf_nt"),
+                   (128, "64x64x512_F8_F8_B16_w4_x0_sk5_fsk_pf"), (512, "64x64x512_F8_F8_B16_w0_x4_sk1_pf"),
+                   (2048, "96x64x256_F8_F8_B16_w0_x0_sk1")),
+    (4096, 1280): ((8, "16x16x256_F8_F8_B16_w2_x0_sk1_pf_nt"), (32, "32x16x256_F8_F8_B16_w0_x0_sk1_pf_nt"),
+                   (128, "64x32x256_F8_F8_B16_w2_x4_sk1_pf"), (512, "128x64x256_F8_F8_B16_w4_x4_sk1_pf"),
+                   (2048, "128x128x128_F8_F8_B16_w0_x4_sk1_pf")),
+    (4608, 5120): ((8, "16x32x512_F8_F8_B16_w2_x0_sk1_pf_nt"), (32, "32x32x512_F8_F8_B16_w2_x0_sk1_pf_nt"),
+                   (128, "64x64x512_F8_F8_B16_w2_x4_sk1_pf"), (512, "128x128x256_F8_F8_B16_w2_x4_sk1_pf"),
+                   (2048, "128x192x128_F8_F8_B16_w0_x4_sk1")),
+    (5120, 2304): ((8, "16x32x256_F8_F8_B16_w4_x0_sk1_pf_nt"), (32, "32x32x256_F8_F8_B16_w0_x0_sk1_pf_nt"),
+                   (128, "64x64x256_F8_F8_B16_w0_x4_sk1_pf"), (512, "96x64x256_F8_F8_B16_w2_x4_sk1"),
+                   (2048, "96x256x128_F8_F8_B16_w0_x0_sk1")),
+    (5120, 8192): ((8, "16x32x512_F8_F8_B16_w4_x0_sk1_pf_nt"), (32, "32x32x512_F8_F8_B16_w2_x0_sk1_pf_nt"),
+                   (128, "64x64x512_F8_F8_B16_w2_x4_sk1_pf"), (512, "96x128x256_F8_F8_B16_w2_x4_sk1_pf"),
+                   (2048, "96x256x128_F8_F8_B16_w2_x4_sk1")),
+    (25600, 6144): ((8, "16x64x512_F8_F8_B16_w4_x0_sk1_pf_nt"), (32, "32x128x512_F8_F8_B16_w0_x0_sk1_pf_nt"),
+                    (128, "128x128x256_F8_F8_B16_w4_x0_sk1_pf_nt"), (512, "128x128x256_F8_F8_B16_w0_x4_sk1"),
+                    (2048, "128x256x128_F8_F8_B16_w2_x4_sk1")),
+    (32768, 1280): ((8, "16x64x256_F8_F8_B16_w0_x0_sk1_pf_nt"), (32, "32x64x128_F8_F8_B16_w2_x0_sk1_pf_nt"),
+                    (128, "128x128x128_F8_F8_B16_w2_x0_sk1_pf_nt"), (512, "128x256x128_F8_F8_B16_w0_x4_sk1"),
+                    (2048, "128x256x128_F8_F8_B16_w2_x4_sk1")),
+})
+"""FlyDSL's MXFP8 GEMM kernel for DS 1017's dense shapes, by the rows of the call: the first entry whose
+rows are as many or more (the last past them)."""
+
+
+def gemm_kernel(m: int, n: int, k: int) -> str | None:
+    """``GEMM_TILES``' kernel for an ``[m, k] x [n, k]`` call; ``None`` (FlyDSL's pick) for other shapes."""
+    tiles = GEMM_TILES.get((n, k))
+    if tiles is None:
+        return None
+    return "flydsl_mxpsh_" + next((name for rows, name in tiles if m <= rows), tiles[-1][1])
+
+
+def gemm_fp8(q: torch.Tensor, s: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, packed: torch.Tensor
+             ) -> torch.Tensor:
+    """The dense MXFP8 GEMM (``Backend.gemm``): FlyDSL's on the preshuffled weight
+    (``formats.dense_preshuffle``) with its scales by row, bf16 ``[M, N]``. ``scale`` is not read."""
+    n, k = weight.shape
+    if not formats.preshuffle_fits(n, k):
+        raise ValueError(f"an FP8 weight of {n} x {k} is not preshuffled (formats.preshuffle_fits)")
+    out = torch.empty((q.shape[0], n), dtype=torch.bfloat16, device=q.device)
+    return run_gemm_a8w8_mxfp8(q, weight.view(torch.float8_e4m3fn), s.view(E8M0),
+                               formats.row_scales(packed, n, k).view(E8M0), out,
+                               kernel_name=gemm_kernel(q.shape[0], n, k))
+
+
+def mhc_seam(residual: torch.Tensor, fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor, rms_eps: float,
+             pre_eps: float, sinkhorn_eps: float, post_mult: float, iters: int, pre: torch.Tensor | None,
+             x: torch.Tensor | None = None, post: torch.Tensor | None = None, comb: torch.Tensor | None = None, *,
+             norm_weight: torch.Tensor, norm_eps: float) -> tuple[torch.Tensor, ...]:
+    """The delayed mHC seam (``Backend.hc_seam``) in FlyDSL's mega mHC: ``(stream, post [T, 4, 1],
+    comb [T, 4, 4], layer_input, next pre [T, 4])`` as aiter's Triton seam returns them."""
+    t, n, h = residual.shape
+    if t == 0:
+        f32 = residual.new_empty((0, n), dtype=torch.float32)
+        return residual, f32[..., None], f32[..., None].expand(0, n, n), residual.new_empty((0, h)), f32
+    out = torch.empty_like(residual) if x is not None else None
+    return flydsl_mega_mhc(residual, fn, scale, base, rms_eps, pre_eps, sinkhorn_eps, post_mult, iters, pre,
+                           x.contiguous() if x is not None else None,
+                           post.contiguous() if post is not None else None,
+                           comb.contiguous() if comb is not None else None, norm_weight, norm_eps, residual_out=out)
+
+
+class Tiles(NamedTuple):
+    """One choice of the MoE's kernels: the rows a block of the sorting holds and the two stages, by
+    the names FlyDSL registers them under (``moe_kernels.get_flydsl_kernel_params``)."""
+    block_m: int
+    stage1: str
+    stage2: str
+
+
+FEW = Tiles(64, "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w3_gui", "flydsl_moe2_afp8_wfp4_bf16_t64x256x256_reduce")
+"""For a decode step's rows (fastest of FlyDSL's A8W4 tiles at 32 and 512 received rows on MI355X)."""
+MANY = Tiles(128, "flydsl_moe1_afp8_wfp4_bf16_t128x256x256_w2_gui",
+             "flydsl_moe2_afp8_wfp4_bf16_t128x256x256_reduce_bnt2_persist")
+"""For a prefill's (fastest at 6000)."""
+MANY_FROM = 3072
+"""From how many expected rows ``MANY`` (between 2048 and 4096 received rows it overtakes ``FEW``). Both
+give the same bits: each row's sums in the same order."""
+
+
+class FlyMoE:
+    """The routed experts (``Backend.experts``) and the dispatch quantizer (``Backend.mxfp8``) on FlyDSL
+    kernels alone. The sorting's workspaces are kept for the process (a graph reads them)."""
+
+    def __init__(self) -> None:
+        self._workspaces: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+    def mxfp8(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """FlyDSL's per-32 MXFP8 quantizer: e4m3 and e8m0 exponents per 32 (aiter's ``per_1x32``'s bits)."""
+        q, s = per_1x32_mx_quant(x.contiguous(), "fp8")
+        return q, s.view(E8M0)
+
+    def _workspace(self, device: torch.device, size: int) -> torch.Tensor | None:
+        if size == 0:
+            return None
+        key = (device, size)
+        if key not in self._workspaces:
+            self._workspaces[key] = torch.empty(size, dtype=torch.int32, device=device)
+        return self._workspaces[key]
+
+    def __call__(self, x: torch.Tensor, weights: torch.Tensor, ids: torch.Tensor, w13: torch.Tensor,
+                 p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor, limit: float,
+                 expert_mask: torch.Tensor | None = None, num_local_tokens: torch.Tensor | None = None,
+                 scales: torch.Tensor | None = None, expected: int | None = None) -> torch.Tensor:
+        """The routed experts' weighted sum, bf16 ``[rows, dim]`` (``Backend.experts``): ``x`` bf16, or
+        MXFP8 with ``scales``; the stacks in aiter's layout (``formats.aiter_expert_layout``), whose packed
+        scales hold aiter's shuffled ue8m0 scales; ``expert_mask`` the slots of all ranks, 1 for this
+        rank's; ``num_local_tokens`` how many rows hold tokens (on the device; the rest are not read and
+        their rows of the result not written); ``expected`` picks the tiles (``MANY_FROM``)."""
+        rows, dim = x.shape
+        if rows == 0:
+            return x.new_zeros(x.shape, dtype=torch.bfloat16)
+        if scales is None:
+            x, scales = self.mxfp8(x.to(torch.bfloat16))
+        device, topk, experts = x.device, ids.shape[1], w13.shape[0]
+        slots = expert_mask.numel() if expert_mask is not None else experts
+        tiles = MANY if (expected if expected is not None else rows) >= MANY_FROM else FEW
+        bm = tiles.block_m
+        ids = ids.to(torch.int32).contiguous()
+
+        # The sorting: each choice's row in blocks of one expert (aiter's _flydsl_moe_sorting sizes).
+        blocks = -(-(rows * topk + slots * bm - topk) // bm)
+        sorted_ids = torch.empty(blocks * bm, dtype=torch.int32, device=device)
+        sorted_weights = torch.empty(blocks * bm, dtype=torch.float32, device=device)
+        sorted_experts = torch.empty(blocks, dtype=torch.int32, device=device)
+        valid = torch.empty(2, dtype=torch.int32, device=device)
+        nothing = torch.empty((0, 0), dtype=torch.bfloat16, device=device)  # no output to zero: stage 2 writes per choice
+        moe_sorting_flydsl(ids, weights.float().contiguous(), sorted_ids, sorted_weights, sorted_experts, valid,
+                           nothing, slots, bm, expert_mask, num_local_tokens,
+                           self._workspace(device, moe_sorting_get_workspace_size(rows, slots, topk, bm)))
+        x_scales = torch.empty((-(-blocks * bm // 32) * 32, -(-(dim // 32) // 8) * 8), dtype=torch.uint8, device=device)
+        mxfp4_moe_scale_sort(x_scales, scales, sorted_ids, valid, rows, dim)
+
+        p1 = moe_kernels.get_flydsl_kernel_params(tiles.stage1)
+        assert p1 is not None
+        hidden, hidden_scales = moe_kernels.flydsl_moe_stage1(
+            x, w13.view(FP4), sorted_ids, sorted_experts, valid, None, topk, tile_m=p1["tile_m"],
+            tile_n=p1["tile_n"], tile_k=p1["tile_k"], a_dtype="fp8", b_dtype="fp4", out_dtype="fp8", act="silu",
+            w1_scale=p13.view(experts * w13.shape[1], -1).view(E8M0), a1_scale=x_scales.view(E8M0),
+            use_async_copy=True, k_batch=p1.get("k_batch", 1), waves_per_eu=p1.get("waves_per_eu"),
+            b_nt=p1.get("b_nt", 2), gate_mode=p1.get("gate_mode", "separated"), xcd_swizzle=p1.get("xcd_swizzle", 0),
+            swiglu_limit=limit if limit > 0 else None, k_wave=p1.get("k_wave", 1))
+
+        p2_ = moe_kernels.get_flydsl_kernel_params(tiles.stage2)
+        assert p2_ is not None
+        per_choice = torch.empty((rows, topk, dim), dtype=torch.bfloat16, device=device)
+        moe_kernels.flydsl_moe_stage2(
+            hidden.view(rows, topk, -1), w2.view(FP4), sorted_ids, sorted_experts, valid, per_choice, topk,
+            tile_m=p2_["tile_m"], tile_n=p2_["tile_n"], tile_k=p2_["tile_k"], a_dtype="fp8", b_dtype="fp4",
+            out_dtype="bf16", mode=p2_.get("mode", "reduce"), w2_scale=p2.view(experts * w2.shape[1], -1).view(E8M0),
+            a2_scale=hidden_scales, sorted_weights=sorted_weights, sort_block_m=p2_.get("sort_block_m", 0),
+            persist=p2_.get("persist"), waves_per_eu=p2_.get("waves_per_eu"),
+            use_async_copy=p2_.get("use_async_copy", False), cu_num_mul=p2_.get("cu_num_mul", 1),
+            b_nt=p2_.get("b_nt", 0), xcd_swizzle=p2_.get("xcd_swizzle", 0), return_per_slot=True,
+            expert_mask=expert_mask, topk_ids=ids, use_valid_token_count=num_local_tokens is not None)
+
+        out = torch.empty((rows, dim), dtype=torch.bfloat16, device=device)
+        count = (num_local_tokens if num_local_tokens is not None
+                 else torch.full((1,), rows, dtype=torch.int32, device=device))
+        reduce_rows(per_choice, out, rows, topk, dim, expert_mask, ids, count)
+        return out
+
+
+def backend(moe: FlyMoE) -> Backend:
+    """The DS 1017 definitions on FlyDSL's kernels (``moe`` the unit instance's routed experts)."""
+    return Backend(gemm=gemm_fp8, sparse_attn=sparse_mla.sparse_attn, hc_seam=mhc_seam, mxfp8=moe.mxfp8,
+                   experts=moe)
+
