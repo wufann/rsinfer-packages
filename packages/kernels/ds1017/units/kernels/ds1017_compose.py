@@ -61,12 +61,17 @@ class Pieces:
     """``(x, weight, scale, packed)``."""
     silu: Fn
     """``(x)``."""
+    rope: Fn | None = None
+    """Optional ``(x, cos_sin, positions, rotary, inverse)``: ``rope`` in one call of the backend's own
+    (the positions and the table read where they are); ``None``: the table gathered here, ``rotate``."""
 
 
 # ---------------------------------------------------------------- rotation, quantization, records
 
 def rope(p: Pieces, x: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int,
          inverse: bool = False) -> torch.Tensor:
+    if p.rope is not None:
+        return p.rope(x, cos_sin, positions, rotary, inverse)
     half = rotary // 2
     pos = positions.long()
     freqs = torch.complex(cos_sin[pos, :half], cos_sin[pos, half:])
@@ -154,8 +159,10 @@ def load_keys(cache: torch.Tensor, entries: int, segments: torch.Tensor, total: 
     held, held_scales = formats.key_sections(cache, entries, dim)
     data = torch.zeros(total, dim // 2, dtype=torch.uint8, device=cache.device)
     scales = torch.zeros(total, dim // formats.BLOCK, dtype=torch.uint8, device=cache.device)
-    data[dst] = held.flatten(0, 1)[src]
-    scales[dst] = held_scales.flatten(0, 1)[src]
+    # Indexed by (page, entry): the sections are strided views, and flattening one copies the whole cache.
+    page, entry = src // entries, src % entries
+    data[dst] = held[page, entry]
+    scales[dst] = held_scales[page, entry]
     return data, scales
 
 
@@ -197,7 +204,7 @@ def candidate_mask(candidates: torch.Tensor, width: int, block: int) -> torch.Te
     return keep[:, :count].repeat_interleave(block, dim=-1)[:, :width]
 
 
-def _choose(p: Pieces, score: torch.Tensor, lens: torch.Tensor, topk: int, mode: str, candidates: torch.Tensor | None,
+def choose(p: Pieces, score: torch.Tensor, lens: torch.Tensor, topk: int, mode: str, candidates: torch.Tensor | None,
             topk_blocks: int, block: int) -> tuple[torch.Tensor, torch.Tensor | None]:
     """``Indexer.forward`` after the scores ``[n, L]``: the causal mask, the candidate blocks, the
     ``topk`` (at most) best positions ascending, those a query does not reach ``-1``."""
@@ -239,7 +246,7 @@ def index_topk(p: Pieces, q_data: torch.Tensor, q_scales: torch.Tensor, weights:
         if width > 0:
             score = p.index_score(q[None, a:b], keys[None, first:first + width], weights[None, a:b])[0]
             lens = (ke[a:b] - first)[:, None].long()
-            best, chosen = _choose(p, score, lens, topk, mode, None if candidates is None else candidates[a:b],
+            best, chosen = choose(p, score, lens, topk, mode, None if candidates is None else candidates[a:b],
                                    topk_blocks, block)
             out[a:b] = torch.where(best >= 0, best + first, NONE)
             if picked is not None and chosen is not None:
@@ -263,8 +270,18 @@ def index_topk_paged(p: Pieces, q_data: torch.Tensor, q_scales: torch.Tensor, we
     held, held_scales = formats.key_sections(cache, entries, dim)
     keys = _values(held.flatten(0, 1)[phys], held_scales.flatten(0, 1)[phys])
     score = p.index_score(_values(q_data, q_scales)[:, None], keys, weights[:, None])[:, 0]
-    best, chosen = _choose(p, score, lens[:, None].long(), topk, mode, candidates, topk_blocks, block)
-    return torch.where(best >= 0, phys.gather(1, best.clamp_min(0)), NONE), chosen
+    return choose_paged(p, score, entries, block_table, lens, topk, mode, candidates, topk_blocks, block)
+
+
+def choose_paged(p: Pieces, score: torch.Tensor, entries: int, block_table: torch.Tensor, lens: torch.Tensor,
+                 topk: int, mode: str, candidates: torch.Tensor | None, topk_blocks: int, block: int
+                 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``index_topk_paged`` after its scores ``[n, width]`` (a backend may score in a kernel of its
+    own): the choice, as cache rows."""
+    best, chosen = choose(p, score, lens[:, None].long(), topk, mode, candidates, topk_blocks, block)
+    at = best.clamp_min(0)
+    rows = block_table.long().gather(1, at // entries) * entries + at % entries
+    return torch.where(best >= 0, rows, NONE), chosen
 
 
 # ---------------------------------------------------------------- the compressor
@@ -402,7 +419,9 @@ def moe(gate: Fn, experts: Fn, ep_experts: Fn, shared: Fn, group: Any, x: torch.
         y = ep_experts(group, x, weights, indices, *stacks, limit, where, taken)
     else:
         y = experts(x, weights, indices, *stacks, limit)
-    y = y + shared(x, *shared_weights, limit)
+    # The same sum as ``y + shared(...)`` (bf16 promotes to fp32 exactly), but both operands fp32: on ROCm
+    # torch's mixed-dtype add kernel takes ~25 us for [8, 5120] against ~4 us (doc/rsi/2026-11-25-rocm-port.md).
+    y = y + shared(x, *shared_weights, limit).float()
     return y.to(x.dtype)
 
 

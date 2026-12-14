@@ -1,6 +1,6 @@
 [package]
 name = "kernels-ds1017"
-version = "0.1.0"
+version = "0.2.0"
 category = "kernel"
 description = "DS1017 op definitions, FP8/FP4 format codecs, EP collectives, YOCO gather, and reference/Triton ops."
 tags = ["kernels", "ds1017", "fp4", "fp8", "engram", "yoco"]
@@ -8,7 +8,7 @@ tags = ["kernels", "ds1017", "fp4", "fp8", "engram", "yoco"]
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
-devices = ["cpu", "cuda"]
+devices = ["cpu", "cuda", "rocm"]
 
 [provides]
 services = []

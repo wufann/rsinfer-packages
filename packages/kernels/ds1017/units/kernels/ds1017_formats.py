@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import functools
 import math
+from collections.abc import Callable
 
 import torch
 
@@ -170,6 +171,67 @@ def shared_layout(w13: torch.Tensor, p13: torch.Tensor, p2: torch.Tensor, mega: 
     place(w13, mega_rows(w13.shape[0], True, False), 0)
     place(p13, mega_rows(w13.shape[0], True, True), 1)  # packed scales: [K / 128, rows, 4]
     place(p2, mega_rows(p2.shape[1], False, True), 1)
+
+
+CHECKPOINT_LAYOUT, MEGA_LAYOUT, AITER_LAYOUT = 0, 1, 2
+"""The layouts of the expert stacks (``experts.layout`` in the weights): the checkpoint's rows with
+DeepGEMM's packed scales; the fused MoE kernel's rows (``expert_layout``); aiter's MXFP4 MoE layout
+(``aiter_expert_layout``)."""
+
+
+def _byte_permutation(shuffle: Callable[[torch.Tensor], torch.Tensor], shape: tuple[int, ...],
+                      device: torch.device) -> torch.Tensor:
+    """For a byte shuffle that moves bytes without reading them (``shuffle(t)`` for a uint8 ``t`` of
+    ``shape``), the indices ``p`` with ``shuffle(t).flatten() == t.flatten()[p]``: found by shuffling
+    the four bytes of every index, each a tensor of their own."""
+    n = math.prod(shape)
+    index = torch.arange(n, dtype=torch.int64, device=device)
+    out = torch.zeros(n, dtype=torch.int64, device=device)
+    for byte in range(4 if n >= 1 << 24 else 3):
+        digits = ((index >> (8 * byte)) & 0xFF).to(torch.uint8).view(shape)
+        out |= shuffle(digits).reshape(-1).to(torch.int64) << (8 * byte)
+    return out
+
+
+@functools.cache
+def _aiter_permutations(rows13: int, k13: int, rows2: int, k2: int, device: torch.device
+                        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The byte permutations of one expert into aiter's layout: its ``w13`` ``[rows13, k13 / 2]`` and
+    ``w2`` ``[rows2, k2 / 2]`` FP4 bytes, and its packed scales of both (``pack_scales``)."""
+    from aiter.ops.shuffle import shuffle_scale, shuffle_weight  # pyright: ignore[reportMissingImports]
+
+    fp4 = torch.float4_e2m1fn_x2
+
+    def weight(gate_up: bool) -> Callable[[torch.Tensor], torch.Tensor]:
+        return lambda t: shuffle_weight(t.view(fp4).unsqueeze(0), is_guinterleave=True,
+                                        gate_up=gate_up).view(torch.uint8)
+
+    def scales(n: int, k32: int, gate_up: bool) -> Callable[[torch.Tensor], torch.Tensor]:
+        return lambda t: shuffle_scale(unpack_scales(t, n, k32).contiguous(), 1, True, gate_up)
+
+    return (_byte_permutation(weight(True), (rows13, k13 // 2), device),
+            _byte_permutation(scales(rows13, k13 // BLOCK, True), packed_shape(rows13, k13), device),
+            _byte_permutation(weight(False), (rows2, k2 // 2), device),
+            _byte_permutation(scales(rows2, k2 // BLOCK, False), packed_shape(rows2, k2), device))
+
+
+def aiter_expert_layout(w13: torch.Tensor, p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor, aiter: bool) -> None:
+    """An expert stack in place, from the checkpoint's layout to the one aiter's MXFP4 MoE kernels read
+    (``aiter``) or back, each expert on its own: its FP4 bytes shuffled as SGLang's gfx950 path shuffles
+    a DeepSeek-V4.1 stack (``aiter.ops.shuffle.shuffle_weight`` with gate and up interleaved, ``w13``
+    being an expert's ``w1`` over its ``w3``), and its scales unpacked from ``pack_scales`` and shuffled
+    likewise (``shuffle_scale``), into the packed scales' own bytes (as many). Which slot holds which
+    expert is not touched."""
+    experts, rows13, half13 = w13.shape
+    rows2, half2 = w2.shape[1:]
+    perms = _aiter_permutations(rows13, half13 * 2, rows2, half2 * 2, w13.device)
+    for t, perm in zip((w13, p13, w2, p2), perms, strict=True):
+        p = perm if aiter else perm.argsort()
+        flat = t.view(experts, -1)
+        if flat.shape[1] != p.numel():
+            raise ValueError(f"an expert of {tuple(t.shape)} has {flat.shape[1]} bytes, its permutation {p.numel()}")
+        for e in range(experts):
+            flat[e].copy_(flat[e][p])
 
 
 def block_rows(scale: torch.Tensor, n: int) -> torch.Tensor:
