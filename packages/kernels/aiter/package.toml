@@ -1,6 +1,6 @@
 [package]
 name = "kernels-aiter"
-version = "0.1.0"
+version = "0.2.0"
 category = "kernel"
 description = "AMD MI355X (gfx950) op pack for DeepSeek-V4.1: aiter MXFP8 GEMM and A8W4 fused MoE, MoRI expert-parallel dispatch/combine, aiter sparse MLA prefill, Gluon decode attention, Triton indexer/cache/glue kernels."
 tags = ["kernels", "aiter", "mori", "rocm", "gfx950", "mi355x", "fp4", "fp8", "ds1017"]
@@ -17,7 +17,7 @@ services = []
 capabilities = ["op.pack.aiter@1"]
 
 [requires]
-packages = ["kernels-ds1017"]
+packages = ["kernels-ds1017", "kernels-rocm"]
 capabilities = ["model.ds1017@1"]
 
 [entry]

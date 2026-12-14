@@ -43,7 +43,7 @@ capturable. The routed experts are not among them here: aiter's MoE and MoRI's e
 back from the device, on one rank or several."""
 
 EP = (("ds.ep_experts@1", "ep_experts"), ("ds.moe@1", "moe"))
-"""The definitions ``ops.MoriEP`` solves, with this instance's buffers in mori's symmetric heap."""
+"""The definitions ``kernels.rocm.backend.MoriEP`` solves, with this instance's buffers in mori's symmetric heap."""
 
 
 FORCE_REDUCE = "AITER_FLYDSL_FORCE_REDUCE"
@@ -98,6 +98,7 @@ class Unit:
         if not torch.version.hip:
             return
         from kernels.aiter import moe_reduce, ops
+        from kernels.rocm.backend import MoriEP
 
         # aiter's MXFP4 MoE adds its experts' outputs up with atomics by default, so two runs of a step
         # differ in the last bits (and a recorded graph replays other values than the eager step it was
@@ -108,18 +109,20 @@ class Unit:
         # the second keeps to the kernels that do (about a third slower there; doc/rsi/2026-11-25-rocm-port.md).
         ctx.effect(deterministic_moe, label="deterministic MoE kernels")
         aiter, triton = library("amd-aiter"), library("triton")
+        moe = ops.AiterMoE()
+        backend = ops.backend(moe)
         # A rank's tokens in a step at most: what the expert-parallel buffers hold.
-        mori_ep = ops.MoriEP(config["sched.token_budget"] + config["batch.max_rows"])
+        mori_ep = MoriEP(config["sched.token_budget"] + config["batch.max_rows"], backend)
         ctx.effect(lambda: mori_ep.close, label="expert-parallel buffers")
         # aiter's deterministic MoE ends in a reduction over the whole receive buffer; the received
         # count bounds it (kernels/aiter/moe_reduce.py).
-        ctx.effect(lambda: moe_reduce.hook(mori_ep.counted), label="count-bounded MoE reduction")
+        ctx.effect(lambda: moe_reduce.hook(moe.counted), label="count-bounded MoE reduction")
         bound = dict(EP)
         for definition in SOLUTIONS:
             solution = f"{BACKEND}.{definition}"
             name = bound.get(definition, definition.split(".", 1)[1].split("@")[0])
-            fn = getattr(mori_ep, name) if definition in bound else getattr(ops, name)
-            owner = f"{ops.__name__}:MoriEP.{name}" if definition in bound else f"{ops.__name__}:{name}"
+            fn = getattr(mori_ep, name) if definition in bound else getattr(backend, name)
+            owner = f"kernels.rocm.backend:{'MoriEP' if definition in bound else 'Backend'}.{name} ({ops.__name__})"
             used = aiter if definition in AITER else triton if definition in TRITON else "torch"
             ctx.register("kernels.catalog@1", Implementation(
                 Solution(solution, definition, owner, library=used, capturable=definition not in HOST_DEPENDENT,

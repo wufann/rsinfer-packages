@@ -1,0 +1,31 @@
+[package]
+name = "kernels-rocm"
+version = "0.1.0"
+category = "kernel"
+description = "DS1017 pieces shared by the AMD backends (kernels-aiter, kernels-flydsl): Triton FP8/RoPE/gate/cache kernels, the Gluon decode attention, the indexer scores, the compositions on five injected library kernels, MoRI expert-parallel exchange. A library: no unit."
+tags = ["kernels", "rocm", "gfx950", "mi355x", "triton", "gluon", "mori", "ds1017"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["rocm"]
+archs = ["gfx950"]
+python_packages = ["triton"]
+
+[provides]
+services = []
+capabilities = ["op.pack.rocm@1"]
+
+[requires]
+packages = ["kernels-ds1017"]
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_kernels_rocm.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "Triton and Gluon kernels tuned on MI355X / MI350X (gfx950). Other CDNA archs: rerun the port's probes (warps per head count, launch shapes) before adding the arch."

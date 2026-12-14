@@ -1,0 +1,339 @@
+"""A DS 1017 backend on AMD GPUs from five library kernels: everything the backends ``aiter`` and
+``flydsl`` do alike, written once, with what they call differently passed in.
+
+- ``gemm(q, s, weight, scale)``: the dense MXFP8 GEMM, ``q`` e4m3 ``[M, K]`` and ``s`` its ue8m0 bytes
+  ``[M, K / 32]`` (``common.quant_fp8``), the weight's FP8 bytes ``[N, K]`` as the model lays them out for
+  this backend with their 32 x 32 ue8m0 scales ``[N / 32, K / 32]``; bf16 ``[M, N]``.
+- ``sparse_attn(q, source, idx, sink, scale)``: a prefill's attention over the keys it loaded
+  (``compose``'s ``sparse_attn``), ``[tokens, heads, dim]``.
+- ``hc_seam``: the delayed mHC seam with the arguments and returns of aiter's Triton
+  ``mhc_fused_post_pre_delayed_rmsnorm`` (four copies of the stream).
+- ``mxfp8(x)``: ``x`` bf16 ``[M, K]`` (M > 0) as e4m3 ``[M, K]`` and its e8m0 exponents per 32
+  ``[M, K / 32]``, the format MoRI carries and the routed experts read.
+- ``experts(x, weights, ids, w13, p13, w2, p2, limit, expert_mask, num_local_tokens, scales)``: the
+  routed experts' weighted sum, bf16 ``[rows, dim]``, on the stacks as the model lays them out for this
+  backend; ``x`` bf16, or MXFP8 with ``scales``; ``expert_mask`` the slots of all ranks, 1 for this
+  rank's; ``num_local_tokens`` how many rows of a fixed-size buffer hold tokens (on the device).
+"""
+# pyright: reportUnknownMemberType=false, reportUnknownVariableType=false, reportUnknownArgumentType=false
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import torch
+
+from kernels import ds1017_compose as compose
+from kernels.rocm import common, indexer
+from kernels.rocm.common import BLOCK, rows_of
+
+Gemm = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+
+PURE = ("fake_quant_fp8", "fake_quant_fp4", "linear", "grouped_linear", "index_score", "rms_norm", "top", "silu",
+        "pool", "engram_gate", "hc_mixes", "hc_pre", "hc_post", "moe_gate", "cache_attn", "store_cache",
+        "load_values", "load_keys", "quant_index_q", "engram_hash", "engram_fetch")
+"""The definitions both backends run as ``common`` has them."""
+
+STEP_ROWS = 256
+"""From how many rows of a rank in a step ``MoriEP.moe`` runs the shared expert beside the exchange
+(a prefill's); fewer (a decode step's) in line."""
+
+MORI_GROUP = "rsinfer.mori"
+"""The name the comm group's process group is registered under for mori's symmetric heap."""
+
+
+class Backend:
+    """The DS 1017 definitions on the given library kernels: an attribute of each definition's name
+    (``ds.<name>@1``), except ``ds.moe@1`` and ``ds.ep_experts@1`` (``MoriEP``'s, which holds buffers)."""
+
+    def __init__(self, gemm: Gemm, sparse_attn: Callable[..., torch.Tensor], hc_seam: Callable[..., Any],
+                 mxfp8: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+                 experts: Callable[..., torch.Tensor]) -> None:
+        self.gemm, self.sparse_attn, self.hc_seam, self.mxfp8, self.experts = gemm, sparse_attn, hc_seam, mxfp8, experts
+        for name in PURE:
+            setattr(self, name, getattr(common, name))
+        self.pieces = compose.Pieces(rms_norm=common.rms_norm, rotate=common.rotate,
+                                     fake_quant_fp8=common.fake_quant_fp8, fake_quant_fp4=common.fake_quant_fp4,
+                                     index_score=common.index_score, top=common.top, pool=common.pool,
+                                     linear_fp8=self.linear_fp8, silu=common.silu, rope=common.rope_fused)
+        """The pieces above, for ``kernels.ds1017_compose``."""
+
+    # ------------------------------------------------------------ the dense FP8 GEMM
+
+    def linear_fp8(self, x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor,
+                   packed: torch.Tensor | None = None) -> torch.Tensor:
+        """``x @ weight.T`` with ``x`` quantized to FP8 per 32 (``common.quant_fp8``, the reference's
+        rounding) and the checkpoint's FP8 ``weight`` with its ue8m0 32 x 32 block scales, in ``x``'s
+        dtype, on ``gemm``. ``packed`` (the scales as DeepGEMM reads them) is not used."""
+        rows = rows_of(x)
+        n = weight.shape[0]
+        if rows.shape[0] == 0:
+            return x.new_empty((*x.shape[:-1], n))
+        q, s = common.quant_fp8(rows)
+        return self.gemm(q, s, weight, scale).view(*x.shape[:-1], n).to(x.dtype)
+
+    def attn_qkv(self, x: torch.Tensor, wq_a: torch.Tensor, sq_a: torch.Tensor, pq_a: torch.Tensor,
+                 wkv: torch.Tensor, skv: torch.Tensor, pkv: torch.Tensor, q_norm: torch.Tensor, eps: float,
+                 wq_b: torch.Tensor, sq_b: torch.Tensor, pq_b: torch.Tensor, iwq_b: torch.Tensor | None,
+                 isq_b: torch.Tensor | None, ipq_b: torch.Tensor | None, heads: int, head_dim: int
+                 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """``compose.attn_qkv`` with ``x`` quantized once for ``wq_a`` and ``wkv``, and ``q_norm`` with the
+        quantization of its output in one kernel, once for ``wq_b`` and the indexer's ``wq_b``."""
+        rows = rows_of(x)
+        if rows.shape[0] == 0 or rows.dtype != torch.bfloat16 or wq_a.shape[0] > 8192:
+            return compose.attn_qkv(self.pieces, x, wq_a, sq_a, pq_a, wkv, skv, pkv, q_norm, eps, wq_b, sq_b, pq_b,
+                                    iwq_b, isq_b, ipq_b, heads, head_dim)
+        q8, s8 = common.quant_fp8(rows)
+        qr = self.gemm(q8, s8, wq_a, sq_a)
+        kv = self.gemm(q8, s8, wkv, skv)
+        r8, rs8 = common.rms_quant(qr, q_norm, eps)
+        q = self.gemm(r8, rs8, wq_b, sq_b).unflatten(-1, (heads, head_dim))
+        iq = self.gemm(r8, rs8, iwq_b, isq_b) if iwq_b is not None and isq_b is not None else None
+        return q, kv, iq
+
+    def shared_expert(self, x: torch.Tensor, w13: torch.Tensor, s13: torch.Tensor, p13: torch.Tensor,
+                      w2: torch.Tensor, s2: torch.Tensor, p2: torch.Tensor, limit: float) -> torch.Tensor:
+        """``compose.shared_expert`` in four calls: ``x`` quantized once, ``w1`` and ``w3`` in one GEMM, the
+        clamps, SwiGLU and ``w2``'s input quantization in one Triton kernel, the ``w2`` GEMM. The GEMM's
+        columns are the two products the reference takes."""
+        rows = rows_of(x)
+        if rows.shape[0] == 0 or rows.dtype != torch.bfloat16 or w13.shape[0] % 64:
+            return compose.shared_expert(self.pieces, x, w13, s13, p13, w2, s2, p2, limit)
+        q, s = common.quant_fp8(rows)
+        aq, as_ = common.swiglu_quant(self.gemm(q, s, w13, s13), limit)
+        return self.gemm(aq, as_, w2, s2).view(*x.shape[:-1], w2.shape[0]).to(x.dtype)
+
+    def attn_out(self, o: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int, groups: int,
+                 wo_a: torch.Tensor, wo_b: torch.Tensor, so_b: torch.Tensor, po_b: torch.Tensor) -> torch.Tensor:
+        """``compose.attn_out`` with the inverse rotation and the FP8 rounding in one kernel
+        (``common.unrope_quant``), and ``wo_b``'s quantization reading ``wo_a``'s per-group products where
+        the einsum leaves them (``[tokens, groups, rank]`` in another order: no copy to flatten them). The
+        same values."""
+        t, _, d = o.shape
+        if t == 0 or o.dtype != torch.bfloat16 or d < BLOCK or d & (d - 1) or o.shape[1] % groups:
+            return compose.attn_out(self.pieces, common.grouped_linear, o, cos_sin, positions, rotary, groups, wo_a,
+                                    wo_b, so_b, po_b)
+        x = common.unrope_quant(o, cos_sin, positions, rotary)
+        y = common.grouped_linear(x.view(t, groups, -1), wo_a.view(groups, wo_a.shape[0] // groups, -1))
+        if y.stride(-1) != 1 or y.shape[-1] % BLOCK:
+            y = y.contiguous()
+        q, s = common.quant_fp8(y)
+        return self.gemm(q, s, wo_b, so_b).to(o.dtype)
+
+    def cache_attn_out(self, q: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int,
+                       window: torch.Tensor, window_idx: torch.Tensor, latents: torch.Tensor | None,
+                       latent_idx: torch.Tensor | None, sink: torch.Tensor, scale: float, groups: int,
+                       wo_a: torch.Tensor, wo_b: torch.Tensor, so_b: torch.Tensor, po_b: torch.Tensor,
+                       window_cnt: torch.Tensor | None = None, latent_cnt: torch.Tensor | None = None) -> torch.Tensor:
+        """``compose.cache_attn_out`` with this backend's ``attn_out``."""
+        o = common.cache_attn(common.rope_fused(q, cos_sin, positions, rotary), window, window_idx, latents,
+                              latent_idx, sink, scale)
+        return self.attn_out(o, cos_sin, positions, rotary, groups, wo_a, wo_b, so_b, po_b)
+
+    def sparse_attn_out(self, q: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int,
+                        source: torch.Tensor, idx: torch.Tensor, sink: torch.Tensor, scale: float, groups: int,
+                        wo_a: torch.Tensor, wo_b: torch.Tensor, so_b: torch.Tensor, po_b: torch.Tensor) -> torch.Tensor:
+        """``compose.sparse_attn_out`` with this backend's ``sparse_attn`` and ``attn_out``."""
+        o = self.sparse_attn(common.rope_fused(q, cos_sin, positions, rotary), source, idx, sink, scale)
+        return self.attn_out(o, cos_sin, positions, rotary, groups, wo_a, wo_b, so_b, po_b)
+
+    def engram(self, index: int, x: torch.Tensor, held: torch.Tensor | None, scales: torch.Tensor | None,
+               ids: torch.Tensor | None, embed_weight: torch.Tensor, embed_scale: torch.Tensor,
+               wkv_w: torch.Tensor, wkv_s: torch.Tensor, wkv_p: torch.Tensor,
+               q_weight: torch.Tensor, k_weight: torch.Tensor, eps: float, inplace: bool = False) -> torch.Tensor:
+        return compose.engram(self.pieces, common.engram_gate, index, x, held, scales, ids, embed_weight, embed_scale,
+                              wkv_w, wkv_s, wkv_p, q_weight, k_weight, eps)
+
+    # ------------------------------------------------------------ the mHC seam
+
+    def hc_step(self, x: torch.Tensor | None, residual: torch.Tensor, pre: torch.Tensor, post: torch.Tensor | None,
+                comb: torch.Tensor | None, fn: torch.Tensor, scale: torch.Tensor, base: torch.Tensor,
+                norm_weight: torch.Tensor, norm_eps: float, iters: int, hc_eps: float, stage: Any = None
+                ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``compose.hc_step`` in ``hc_seam`` (four copies of the stream; other counts: the torch calls). The
+        reference's post mix is ``2 * sigmoid``: the seam's ``hc_post_mult_value``."""
+        if residual.shape[1] != 4:
+            return compose.hc_step(common.hc_post, common.hc_mixes, common.hc_pre, common.rms_norm, x, residual, pre,
+                                   post, comb, fn, scale, base, norm_weight, norm_eps, iters, hc_eps)
+        stream, new_post, new_comb, layer_input, new_pre = self.hc_seam(
+            residual.contiguous(), fn.contiguous(), scale.contiguous(), base.contiguous(), norm_eps, hc_eps, hc_eps,
+            2.0, iters, pre, x, post, comb, norm_weight=norm_weight, norm_eps=norm_eps)
+        return layer_input, stream, new_pre, new_post.squeeze(-1), new_comb
+
+    # ------------------------------------------------------------ the rest, as compose has them
+
+    def moe_experts(self, x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor, w13: torch.Tensor,
+                    p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor, limit: float) -> torch.Tensor:
+        """On one rank: slot ``i`` holds expert ``i``. Its shapes do not follow the values: a graph records it."""
+        if x.shape[0] == 0:
+            return x.new_zeros(x.shape, dtype=torch.float32)
+        return self.experts(x, weights, indices, w13, p13, w2, p2, limit).float()
+
+    def rope(self, x: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int,
+             inverse: bool = False) -> torch.Tensor:
+        return compose.rope(self.pieces, x, cos_sin, positions, rotary, inverse)
+
+    def transform(self, x: torch.Tensor, norm: torch.Tensor | None, eps: float, cos_sin: torch.Tensor | None,
+                  positions: torch.Tensor | None, rotary: int, fmt: str, out: torch.Tensor | None = None
+                  ) -> torch.Tensor:
+        return compose.transform(self.pieces, x, norm, eps, cos_sin, positions, rotary, fmt, out)
+
+    def index_topk(self, q_data: torch.Tensor, q_scales: torch.Tensor, weights: torch.Tensor, k_data: torch.Tensor,
+                   k_scales: torch.Tensor, ks: torch.Tensor, ke: torch.Tensor, longest: int, topk: int, mode: str,
+                   candidates: torch.Tensor | None, topk_blocks: int, block: int,
+                   cache: dict[Any, Any] | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Every query over as many keys from its row's first as the longest row of the step has
+        (``-inf`` past its own; one read of that count back to the host), scored in a Triton kernel
+        (``indexer``); the choice ``compose``'s. The reference scores each row over its own latents: what
+        it gives a query is the same (the rest of the width is never chosen), so the result is too."""
+        width = min(longest, int((ke - ks).max().item())) if ks.numel() else 0
+        score = indexer.scores_rows(q_data, q_scales, weights, k_data, k_scales, ks, ke, width)
+        best, chosen = compose.choose(self.pieces, score, (ke - ks)[:, None].long(), topk, mode, candidates,
+                                      topk_blocks, block)
+        return torch.where(best >= 0, best + ks[:, None].long(), compose.NONE), chosen
+
+    def index_topk_paged(self, q_data: torch.Tensor, q_scales: torch.Tensor, weights: torch.Tensor,
+                         cache: torch.Tensor, entries: int, block_table: torch.Tensor, lens: torch.Tensor, width: int,
+                         topk: int, mode: str, candidates: torch.Tensor | None, topk_blocks: int, block: int,
+                         step_cache: dict[Any, Any] | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """The scores in a Triton kernel over the cache's pages (``indexer``), the choice ``compose``'s."""
+        score = indexer.scores_paged(q_data, q_scales, weights, cache, entries, block_table, lens, width)
+        return compose.choose_paged(self.pieces, score, entries, block_table, lens, topk, mode, candidates,
+                                    topk_blocks, block)
+
+    def compress(self, score: torch.Tensor, kv: torch.Tensor, state: torch.Tensor, seq_slot: torch.Tensor,
+                 cu_q: torch.Tensor, cu_k: torch.Tensor, cu_c: torch.Tensor, c_seq: torch.Tensor, ratio: int
+                 ) -> torch.Tensor:
+        return compose.compress(self.pieces, score, kv, state, seq_slot, cu_q, cu_k, cu_c, c_seq, ratio)
+
+    def compress_decode(self, score: torch.Tensor, kv: torch.Tensor, state: torch.Tensor, slot: torch.Tensor,
+                        context_lens: torch.Tensor, ratio: int) -> torch.Tensor:
+        return compose.compress_decode(self.pieces, score, kv, state, slot, context_lens, ratio)
+
+
+class MoriEP:
+    """The routed experts among ranks on MoRI's expert-parallel dispatch and combine, as SGLang's
+    ``moriep`` dispatcher runs them on MI355X: each rank sends its tokens to the ranks that hold their
+    experts and gets back their weighted sums, through mori's symmetric heap and in kernels alone, so a
+    step records into a graph. One op for this unit's instance (its buffers in the heap), sized for
+    ``max_tokens`` of a rank in a step: every rank of a step exchanges through it, whichever rank replays
+    a decode graph and whichever runs a prefill eagerly. The routed experts and the quantizer are the
+    backend's (``Backend.experts``, ``Backend.mxfp8``).
+
+    The heap itself is set up once per process, over the comm group's process group (mori's
+    ``shmem_torch_process_group_init``, collective): the name it is registered under says it was."""
+
+    def __init__(self, max_tokens: int, backend: Backend) -> None:
+        self.max_tokens, self.backend = max_tokens, backend
+        self._op: Any = None
+        self._key: tuple[int, ...] = ()
+        self._mask: torch.Tensor | None = None
+        self._stream: torch.cuda.Stream | None = None
+
+    def close(self) -> None:
+        self._op = self._mask = None
+
+    def _setup(self, group: Any, local: int, topk: int, hidden: int, device: torch.device) -> Any:
+        key = (group.rank, group.size, local, topk, hidden)
+        if self._op is not None and self._key == key:
+            return self._op
+        import mori  # pyright: ignore[reportMissingImports]
+        import torch.distributed as dist
+
+        try:
+            torch._C._distributed_c10d._register_process_group(MORI_GROUP, dist.group.WORLD)  # pyright: ignore
+        except RuntimeError as e:
+            if "already registered" not in str(e):
+                raise
+        else:  # the first time in this process: the heap (every rank of the group at once)
+            mori.shmem.shmem_torch_process_group_init(MORI_GROUP)
+        cus = torch.cuda.get_device_properties(device).multi_processor_count
+        config = mori.ops.EpDispatchCombineConfig(
+            # The tokens travel as MXFP8 (e4m3 and an e8m0 byte per 32 values, SGLang's mxfp8 dispatch): half
+            # the bytes of bf16, and the MoE reads them without quantizing again; the results are the bf16
+            # dispatch's bit for bit. The combine stays bf16: SGLang's FP8 blockwise combine was slower here
+            # (decode 20.4 -> 21.4 ms, a 2048-token prefill 160 -> 180 ms) and 2.7% off.
+            data_type=torch.float8_e4m3fn, rank=group.rank, world_size=group.size, hidden_dim=hidden,
+            scale_dim=hidden // 32, scale_type_size=1, max_token_type_size=2,
+            max_num_inp_token_per_rank=self.max_tokens, num_experts_per_rank=local, num_experts_per_token=topk,
+            warp_num_per_block=16,
+            # mori's intranode combine ends in a grid-wide barrier: no more blocks than CUs (SGLang).
+            block_num=min(80, cus), kernel_type=mori.ops.EpDispatchCombineKernelType.IntraNode,
+            gpu_per_node=group.size)
+        self._op, self._key = mori.ops.EpDispatchCombineOp(config), key
+        self._mask = torch.zeros(local * group.size + 1, dtype=torch.int32, device=device)
+        self._mask[group.rank * local:(group.rank + 1) * local] = 1
+        return self._op
+
+    def ep_experts(self, group: Any, x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor,
+                   w13: torch.Tensor, p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor, limit: float,
+                   slots: torch.Tensor | None = None, taken: torch.Tensor | None = None) -> torch.Tensor:
+        """``ds.ep_experts@1`` (``kernels.ds1017_ep``'s contract, fp32 out): ``_exchange``."""
+        return self._exchange(group, x, weights, indices, w13, p13, w2, p2, limit, slots, taken).float()
+
+    def _exchange(self, group: Any, x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor,
+                  w13: torch.Tensor, p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor, limit: float,
+                  slots: torch.Tensor | None = None, taken: torch.Tensor | None = None) -> torch.Tensor:
+        """The routed experts' weighted sums, bf16 (MoRI's combine adds in bf16). ``w13`` and ``w2``
+        stack this rank's slots, ``rank * local`` onwards; ``slots`` the slot that runs each choice
+        (``None``: slot ``i`` holds expert ``i``). Tokens go to the ranks of their slots (dispatch), each
+        rank runs its slots on what it got (``Backend.experts``, the received count on the device), and the
+        weighted sums come back and are added up (combine, in bf16)."""
+        if x.shape[0] > self.max_tokens:
+            raise ValueError(f"{x.shape[0]} tokens on a rank in a step, the expert-parallel buffers hold "
+                             f"{self.max_tokens} (sched.token_budget + batch.max_rows)")
+        local = w13.shape[0]
+        op = self._setup(group, local, indices.shape[1], x.shape[1], x.device)
+        at = (indices if slots is None else slots).to(torch.int32).contiguous()
+        if taken is not None:  # without a host round trip (bincount would read its size back)
+            first = group.rank * local
+            held = (at >= first) & (at < first + local)
+            taken.scatter_add_(0, (at - first).clamp(0, local - 1).flatten().long(), held.flatten().to(taken.dtype))
+        if x.shape[0]:
+            xq, xs = self.backend.mxfp8(x.to(torch.bfloat16).contiguous())
+        else:  # a rank with no tokens still takes part (a quantizer launches no grid of zero rows)
+            xq = torch.empty((0, x.shape[1]), dtype=torch.float8_e4m3fn, device=x.device)
+            xs = torch.empty((0, x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device)
+        rx, rw, rs, rids, count = op.dispatch(xq, weights.float().contiguous(), xs, at)
+        out = self.backend.experts(rx, rw, rids, w13, p13, w2, p2, limit, self._mask, count, rs)
+        return op.combine(out, None, at)[0][:x.shape[0]]
+
+    def moe(self, group: Any, x: torch.Tensor, gate_weight: torch.Tensor, gate_bias: torch.Tensor,
+            gate_bf16: torch.Tensor, w13: torch.Tensor, p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor,
+            sw13: torch.Tensor, ss13: torch.Tensor, sp13: torch.Tensor, sw2: torch.Tensor, ss2: torch.Tensor,
+            sp2: torch.Tensor, topk: int, route_scale: float, limit: float, to_physical: torch.Tensor | None = None,
+            copies: torch.Tensor | None = None, taken: torch.Tensor | None = None,
+            valid_mask: torch.Tensor | None = None) -> torch.Tensor:
+        """``ds.moe@1`` (``compose.moe``): among ranks with ``ep_experts``. Reads nothing back from the
+        device, one rank or several: a graph records it."""
+        b = self.backend
+        if group.size == 1 or x.dtype != torch.bfloat16:
+            return compose.moe(common.moe_gate, b.moe_experts, self.ep_experts, b.shared_expert, group, x,
+                               gate_weight, gate_bias, (w13, p13, w2, p2), (sw13, ss13, sp13, sw2, ss2, sp2), topk,
+                               route_scale, limit, to_physical, copies, taken)
+        # compose.moe's arithmetic: the routed sum (bf16 out of MoRI's combine) plus the shared expert
+        # (bf16), in fp32, rounded once to bf16, which is what a bf16 add computes, in one kernel.
+        # In a prefill the shared expert runs on a stream of its own meanwhile: MoRI's dispatch and
+        # combine spend much of their time waiting for the other ranks, the combine on 80 of the CUs.
+        # Not in a decode step: there it made the step slower (19.9 -> 21.5 ms, 8 rows a rank).
+        main = torch.cuda.current_stream(x.device)
+        beside = x.shape[0] >= STEP_ROWS
+        side = self._side(x.device) if beside else main
+        if beside:
+            side.wait_stream(main)
+        with torch.cuda.stream(side):
+            shared = b.shared_expert(x, sw13, ss13, sp13, sw2, ss2, sp2, limit)
+        weights, indices = common.moe_gate(x, gate_weight, gate_bias, topk, route_scale)
+        where = compose.slots(to_physical, copies, indices) if to_physical is not None and copies is not None else None
+        routed = self._exchange(group, x, weights, indices, w13, p13, w2, p2, limit, where, taken)
+        if beside:
+            main.wait_stream(side)
+        return routed + shared
+
+    def _side(self, device: torch.device) -> torch.cuda.Stream:
+        """The shared expert's stream on ``device``: every use first waits for the main stream, so what
+        it allocates is never reused under a kernel still queued there."""
+        if self._stream is None or self._stream.device != device:
+            self._stream = torch.cuda.Stream(device)
+        return self._stream
