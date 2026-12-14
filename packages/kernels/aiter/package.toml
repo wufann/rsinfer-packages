@@ -1,0 +1,31 @@
+[package]
+name = "kernels-aiter"
+version = "0.1.0"
+category = "kernel"
+description = "AMD MI355X (gfx950) op pack for DeepSeek-V4.1: aiter MXFP8 GEMM and A8W4 fused MoE, MoRI expert-parallel dispatch/combine, aiter sparse MLA prefill, Gluon decode attention, Triton indexer/cache/glue kernels."
+tags = ["kernels", "aiter", "mori", "rocm", "gfx950", "mi355x", "fp4", "fp8", "ds1017"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["rocm"]
+archs = ["gfx950"]
+python_packages = ["aiter", "mori", "triton"]
+
+[provides]
+services = []
+capabilities = ["op.pack.aiter@1"]
+
+[requires]
+packages = ["kernels-ds1017"]
+capabilities = ["model.ds1017@1"]
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_kernels_aiter.py"]
+
+[adapt]
+design = "DESIGN.md"
+notes = "Tuned on MI355X (gfx950, ROCm 7, aiter + MoRI as in lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x). Other CDNA archs (gfx942) need aiter's kernels for that arch: `rsinfer pkg adapt kernels-aiter --device rocm --arch gfx942`."

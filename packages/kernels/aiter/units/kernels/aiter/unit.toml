@@ -1,0 +1,12 @@
+[unit]
+id = "kernels.aiter"
+kind = "logic"
+process = ["worker"]
+entry = "kernels.aiter.unit:Unit"
+
+[requires]
+services = ["kernels.catalog@1"]
+
+[reads]
+# A rank's tokens in a step at most: the size of its expert-parallel buffers in mori's symmetric heap.
+config = ["sched.token_budget", "batch.max_rows"]
