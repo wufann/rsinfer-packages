@@ -1,6 +1,6 @@
 [package]
 name = "state-swa-slots"
-version = "0.1.0"
+version = "0.1.1"
 category = "state"
 description = "Fixed-size sliding-window & Engram token-tail slot pool implementing StateStore."
 tags = ["state", "swa", "sliding-window", "ds1017"]
@@ -8,7 +8,7 @@ tags = ["state", "swa", "sliding-window", "ds1017"]
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
-devices = ["cpu", "cuda"]
+devices = ["cpu", "cuda", "rocm"]
 
 [provides]
 services = ["state.swa.slots@1"]

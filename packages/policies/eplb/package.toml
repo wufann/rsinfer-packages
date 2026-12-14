@@ -1,6 +1,6 @@
 [package]
 name = "policy-eplb"
-version = "0.1.0"
+version = "0.1.1"
 category = "policy"
 description = "Expert Parallel Load Balancer (EPLB) rebalance policy (policy.rebalance@1)."
 tags = ["policy", "moe", "eplb"]
@@ -8,7 +8,7 @@ tags = ["policy", "moe", "eplb"]
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
-devices = ["cpu", "cuda"]
+devices = ["cpu", "cuda", "rocm"]
 
 [provides]
 services = ["policy.rebalance@1"]

@@ -1,6 +1,6 @@
 [package]
 name = "state-expert-placement"
-version = "0.1.0"
+version = "0.1.1"
 category = "state"
 description = "Dynamic MoE expert placement state table driven by policy.rebalance@1 (EPLB)."
 tags = ["state", "moe", "eplb", "ep"]
@@ -8,7 +8,7 @@ tags = ["state", "moe", "eplb", "ep"]
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
-devices = ["cpu", "cuda"]
+devices = ["cpu", "cuda", "rocm"]
 
 [provides]
 services = ["expert.placement@1"]

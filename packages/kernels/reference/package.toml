@@ -1,6 +1,6 @@
 [package]
 name = "kernels-reference"
-version = "0.1.1"
+version = "0.1.2"
 category = "kernel"
 description = "Portable PyTorch reference op definitions and implementations (CPU and CUDA baseline)."
 tags = ["kernels", "reference", "cpu", "cuda"]
@@ -8,7 +8,7 @@ tags = ["kernels", "reference", "cpu", "cuda"]
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
-devices = ["cpu", "cuda"]
+devices = ["cpu", "cuda", "rocm"]
 
 [provides]
 services = []

@@ -1,6 +1,6 @@
 [package]
 name = "layers-common"
-version = "0.1.1"
+version = "0.1.2"
 category = "layer"
 description = "Shared embedding, sampler, and kernel solution selection helper library used by all models."
 tags = ["layers", "embedding", "sampler"]
@@ -8,7 +8,7 @@ tags = ["layers", "embedding", "sampler"]
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
-devices = ["cpu", "cuda"]
+devices = ["cpu", "cuda", "rocm"]
 
 [provides]
 services = ["layers.embedding@1", "layers.sampler@1"]
