@@ -68,6 +68,17 @@ class DSConfig(msgspec.Struct, frozen=True):
     engram_head_dim: int
     engram_pad_token_id: int
     engram_compressed_vocab_size: int
+    num_nextn_predict_layers: int = 0
+    """Draft layers after the backbone (``mtp.*`` in the checkpoint)."""
+    dspark_block_size: int = 0
+    """Tokens a DSpark block drafts at once; 0: the draft layers are not DSpark's."""
+    dspark_noise_token_id: int = 0
+    """The token the block's positions after its first are embedded as."""
+    dspark_target_layer_ids: tuple[int, ...] = ()
+    """The backbone layers whose attention input (the stream's copies averaged) conditions the draft."""
+    dspark_markov_rank: int = 256
+    dspark_n_routed_experts: int = 0
+    dspark_num_experts_per_tok: int = 0
 
     @staticmethod
     def from_hf(raw: dict[str, Any]) -> DSConfig:
@@ -84,6 +95,10 @@ class DSConfig(msgspec.Struct, frozen=True):
         if any(layer < 0 for layer in engram) or any(a >= b for a, b in zip(engram, engram[1:])):
             raise ValueError(f"engram_layer_ids {list(engram)} must ascend from 0 without duplicates")
         kept = sum(1 for layer in engram if layer < d["num_hidden_layers"])
+        # A config cut to its first layers has no DSpark: its targets and draft layers are past the cut.
+        n, drafts, targets = d["num_hidden_layers"], d.get("num_nextn_predict_layers", 0), d.get("dspark_target_layer_ids", ())
+        draft = bool(d.get("dspark_block_size", 0) and drafts and targets and all(t < n for t in targets)
+                     and len(d["compress_ratios"]) == n + drafts)
         return DSConfig(
             vocab_size=d["vocab_size"], hidden_size=d["hidden_size"], moe_intermediate_size=d["moe_intermediate_size"],
             num_hidden_layers=d["num_hidden_layers"], num_attention_heads=d["num_attention_heads"],
@@ -107,7 +122,13 @@ class DSConfig(msgspec.Struct, frozen=True):
             engram_max_ngram_size=d.get("engram_max_ngram_size", 1), engram_vocab_size=d.get("engram_vocab_size", 0),
             engram_n_heads=d.get("engram_n_heads", 0), engram_head_dim=d.get("engram_head_dim", 0),
             engram_pad_token_id=d.get("engram_pad_token_id", 2),
-            engram_compressed_vocab_size=d.get("engram_compressed_vocab_size", 0))
+            engram_compressed_vocab_size=d.get("engram_compressed_vocab_size", 0),
+            num_nextn_predict_layers=drafts if draft else 0, dspark_block_size=d.get("dspark_block_size", 0) if draft else 0,
+            dspark_noise_token_id=d.get("dspark_noise_token_id", 0),
+            dspark_target_layer_ids=tuple(d.get("dspark_target_layer_ids", ())),
+            dspark_markov_rank=d.get("dspark_markov_rank", 256),
+            dspark_n_routed_experts=d.get("dspark_n_routed_experts", 0) or d["n_routed_experts"],
+            dspark_num_experts_per_tok=d.get("dspark_num_experts_per_tok", 0) or d["num_experts_per_tok"])
 
     @property
     def n_prefill_layer(self) -> int:
@@ -117,6 +138,17 @@ class DSConfig(msgspec.Struct, frozen=True):
 
     def ratio(self, layer: int) -> int:
         return self.compress_ratios[layer]
+
+    @property
+    def dspark(self) -> bool:
+        """Whether the checkpoint has DSpark draft layers."""
+        return self.dspark_block_size > 0 and self.num_nextn_predict_layers > 0
+
+    @property
+    def draft_layers(self) -> range:
+        """The draft layers' indices, after the backbone's (their ``compress_ratios``)."""
+        n = self.num_hidden_layers
+        return range(n, n + self.num_nextn_predict_layers) if self.dspark else range(n, n)
 
     def kv_source(self, layer: int) -> int:
         """The layer whose compressed KV ``layer`` attends over; -1 for a window-only layer."""
@@ -164,6 +196,11 @@ class DSConfig(msgspec.Struct, frozen=True):
                 raise ValueError(f"the quantized dimensions are multiples of 32, not {dims}")
         if self.engram_layer_ids and len(self.engram_num_embeddings) != len(self.engram_layer_ids):
             raise ValueError("engram_num_embeddings needs one entry per Engram layer")
+        if self.dspark:
+            if len(self.compress_ratios) < self.draft_layers.stop or any(self.ratio(i) for i in self.draft_layers):
+                raise ValueError("DSpark's draft layers attend over the sliding window only (compress_ratios 0)")
+            if not self.dspark_target_layer_ids or any(not 0 <= t < n for t in self.dspark_target_layer_ids):
+                raise ValueError(f"dspark_target_layer_ids {list(self.dspark_target_layer_ids)} must be backbone layers")
 
 
 def states(cfg: DSConfig, page_size: int) -> list[StateDecl]:

@@ -66,6 +66,9 @@ DEFINITIONS = ("ds.linear@1", "ds.rms_norm@1", "ds.transform@1", "ds.store_cache
                "ds.compress_decode@1", "ds.hc_step@1", "ds.hc_pre@1", "ds.hc_post@1", "ds.moe@1",
                "ds.engram_hash@1", "ds.attn_qkv@1", "ds.cache_attn_out@1", "ds.sparse_attn_out@1", "ds.engram@1")
 
+DRAFT_DEFINITIONS = ("ds.linear_fp8@1", "ds.moe_gate@1", "ds.moe_experts@1", "ds.shared_expert@1")
+"""What DSpark's draft layers call besides (``models.ds1017.dspark``, through the prefill table: eager)."""
+
 MEGA = frozenset({"deepinfer.ds.moe@1"})
 """Solutions that read the expert stacks in the fused MoE kernel's row order (``formats.expert_layout``)."""
 AITER = frozenset({"aiter.ds.moe@1", "flydsl.ds.moe@1"})
@@ -192,6 +195,82 @@ class PrefixSnapshot:
         return cls(slots_d, ends_d, ring_tok, ring_dst32, cstate)
 
 
+@dataclass
+class Verify:
+    """A verify step's rows (``d`` tokens each from ``starts``), their slot items in ``swa.slots``, and
+    what the step overwrites there as it was before: each layer's ring entries at the step's positions,
+    the compressors' groups still filling (``cstate``), the Engram look-back (``tail``). During the step
+    the compressors' inputs (``pooled``) and the tokens' compressed ids are kept, so that the states
+    after any of its tokens can be made (``rewind``)."""
+
+    rows: list[int]
+    starts: list[int]
+    slots: list[int]
+    tokens: int
+    tracks: dict[int, int]
+    ring: dict[int, torch.Tensor]
+    cstate: dict[int, torch.Tensor]
+    tail: torch.Tensor | None
+    pooled: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict[int, tuple[torch.Tensor, torch.Tensor]])
+    compressed: torch.Tensor | None = None
+
+    @classmethod
+    def before(cls, layers: Any, batch: PersistentBatch, plan: BatchPlan) -> Verify:
+        cfg, slots = layers.cfg, layers.slots
+        rows = [int(r) for r in plan.rows.values()]
+        starts = [int(p) for p in plan.positions.values()]
+        d = int(plan.draft_tokens)
+        if any(int(n) != d for n in plan.num_tokens.values()):
+            raise ValueError("a verify step has its draft tokens in every row")
+        table = layers.batch_tables[f"slots.{SLOT_KIND}"]
+        device = table.device
+        slot_ids = table[torch.tensor([r + 1 for r in rows], dtype=torch.long, device=device)].long()
+        win = cfg.sliding_window
+        cols = (torch.tensor(starts, dtype=torch.long, device=device)[:, None] + torch.arange(d, device=device)) % win
+        ring: dict[int, torch.Tensor] = {}
+        cstate: dict[int, torch.Tensor] = {}
+        for layer in range(cfg.num_hidden_layers):
+            held = slots.bind(layer).buffers()
+            ring[layer] = held["ring"][slot_ids[:, None], cols].clone()
+            if "cstate" in held:
+                cstate[layer] = held["cstate"][slot_ids].clone()
+        tail = (slots.bind(layers.engram_first).buffers()["tail"][slot_ids].clone()
+                if cfg.engram_layer_ids and cfg.engram_max_ngram_size > 1 else None)
+        tracked, destinations, _ = batch.track(SLOT_KIND)
+        tracks = {int(r): int(dst) + 1 for r, dst in zip(tracked, destinations, strict=True)}
+        return cls(rows, starts, [int(s) for s in slot_ids.tolist()], d, tracks, ring, cstate, tail)
+
+    def rewind(self, layers: Any, i: int, dst: int, upto: int) -> None:
+        """Slot item ``dst``, which holds row ``i``'s states as after the whole step, as after the token at
+        position ``upto``: the ring entries of the positions after it back as they were, the groups still
+        filling and the look-back made again from before the step and the tokens up to it."""
+        cfg, slots = layers.cfg, layers.slots
+        start, d, win = self.starts[i], self.tokens, cfg.sliding_window
+        undone = list(range(upto + 1 - start, d))
+        if undone:
+            device = self.ring[0].device
+            j = torch.tensor(undone, dtype=torch.long, device=device)
+            cols = (start + j) % win
+            for layer, before in self.ring.items():
+                slots.bind(layer).buffers()["ring"][dst, cols] = before[i, j]
+        for layer, before in self.cstate.items():
+            state = slots.bind(layer).buffers()["cstate"]
+            state[dst] = before[i]
+            ratio = cfg.ratio(layer)
+            if (upto + 1) % ratio == 0 or layer not in self.pooled:
+                continue  # the group ends at ``upto``: nothing is filling
+            score, kv = self.pooled[layer]
+            for pos in range(max(upto - upto % ratio, start), upto + 1):
+                token = i * d + pos - start
+                state[dst, pos % ratio, 0] = score[token].to(state.dtype)
+                state[dst, pos % ratio, 1] = kv[token].to(state.dtype)
+        if self.tail is not None and self.compressed is not None:
+            tail = slots.bind(layers.engram_first).buffers()["tail"]
+            n = tail.shape[1]
+            taken = self.compressed[i * d:i * d + upto + 1 - start].flip(0)
+            tail[dst] = torch.cat([taken, self.tail[i]])[:n]
+
+
 @dataclass(frozen=True)
 class AttentionLayout:
     """Read and write indices shared by the attention layers of one query view."""
@@ -249,6 +328,8 @@ class Layers:
                 raise ValueError("bounded replay with the prefix cache requires alloc.prefix_replay_tokens >= dsv4.yoco_keep_tokens")
         self._replay_rows: tuple[list[int], list[int], list[int], list[bool], list[int]] | None = None
         self._replay: yoco.Replay | None = None
+        self._verify: Verify | None = None
+        """A speculative step's rows and their slot states as before it (``commit`` rewinds them)."""
         self._full_kv_stored = False
         self._snapshot: PrefixSnapshot | None = None
         self._suffix_shape: tuple[int, int, int, torch.device] | None = None
@@ -598,23 +679,34 @@ class Layers:
     def definitions(self) -> tuple[str, ...]:
         """What a step calls: ``DEFINITIONS``, and among ranks that share the Engram tables the
         kernel that brings their rows in (the MoE's kernel reaches the other ranks' experts itself)."""
+        draft = DRAFT_DEFINITIONS if self.cfg.dspark else ()
         if self.group.size == 1 or not self.cfg.engram_layer_ids:
-            return DEFINITIONS
-        return (*DEFINITIONS, "ds.engram_fetch@1")
+            return (*DEFINITIONS, *draft)
+        return (*DEFINITIONS, *draft, "ds.engram_fetch@1")
 
     def k(self, definition: str) -> KernelFn:
         return self.kernels(self.table, definition)
 
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
-        if plan.draft_tokens:
-            raise ValueError("layers.ds1017 runs no speculative step yet")
         self._sync_flags()
+        self._verify = None
+        if plan.draft_tokens:
+            if key.bucket:
+                raise ValueError("layers.ds1017 verifies drafts in eager steps only (no verify graphs yet)")
+            # A verify step is laid out on the host as a chunk of each row (DSpark's drafts after its last
+            # token), its slot states kept as they were so that ``commit`` can rewind what it rejects.
+            self.table = "prefill"
+            self.bucket = 0
+            self.batch_tables = batch.binding.buffers()
+            self._verify = Verify.before(self, batch, plan)
+            self._snapshot = None
+            self._prepare_laid_out(plan, has_yoco=False)
+            return
         self.table = GRAPH if key.bucket else key.phase
         self.bucket = key.bucket
         self.batch_tables = batch.binding.buffers()
         device = self.batch_tables["req_to_token"].device
         rows = [int(r) + 1 for r in plan.rows.values()]
-        counts = [int(n) for n in plan.num_tokens.values()]
         starts = [int(p) for p in plan.positions.values()]
         self.step = {}
         self._full_kv_stored = False
@@ -670,18 +762,54 @@ class Layers:
             self.extent = {r: self.max_context_len // r if key.bucket else max((p + 1) // r for p in starts)
                            for r in ratios}
         else:
-            self.decode_rows = None
-            self.decode_valid = None
-            # In a mixed step, a row that goes on from the token it sampled is decoding.
-            decoding = [bool(f) and n == 1 for f, n in zip(plan.from_previous.values(), counts, strict=True)]
-            self.layout = self.lay_out(rows, counts, starts, decoding, device)
-            if has_yoco:
-                lengths = [int(n) for n in plan.prompt_lengths.values()]
-                if len(lengths) != len(rows) or any(n <= 0 for n in lengths):
-                    raise ValueError("bounded replay needs a positive prompt length per row")
-                self._replay_rows = rows, counts, starts, decoding, lengths
-                self._replay = yoco.retained(rows, counts, starts, lengths, self.yoco_keep, device,
-                                             compact=self.yoco_mode == "compact")
+            self._prepare_laid_out(plan, has_yoco)
+
+    def _prepare_laid_out(self, plan: BatchPlan, has_yoco: bool) -> None:
+        """A step laid out on the host: prefill chunks, decoding rows among them, a verify step's rows."""
+        device = self.batch_tables["req_to_token"].device
+        rows = [int(r) + 1 for r in plan.rows.values()]
+        counts = [int(n) for n in plan.num_tokens.values()]
+        starts = [int(p) for p in plan.positions.values()]
+        self.step = {}
+        self._full_kv_stored = False
+        self._replay_rows = None
+        self._replay = None
+        self.decode_rows = None
+        self.decode_valid = None
+        # In a mixed step, a row that goes on from the token it sampled is decoding.
+        decoding = [bool(f) and n == 1 and not plan.draft_tokens
+                    for f, n in zip(plan.from_previous.values(), counts, strict=True)]
+        self.layout = self.lay_out(rows, counts, starts, decoding, device)
+        if has_yoco:
+            lengths = [int(n) for n in plan.prompt_lengths.values()]
+            if len(lengths) != len(rows) or any(n <= 0 for n in lengths):
+                raise ValueError("bounded replay needs a positive prompt length per row")
+            self._replay_rows = rows, counts, starts, decoding, lengths
+            self._replay = yoco.retained(rows, counts, starts, lengths, self.yoco_keep, device,
+                                         compact=self.yoco_mode == "compact")
+
+    def commit(self, steps: torch.Tensor, track_steps: torch.Tensor) -> None:
+        """``CommitBackend``: after a verify step, each row's slot states as after the last token it
+        accepted (``steps``: its index), and where ``track_steps`` asks, the states after that token
+        copied into the row's ``StateTrack`` slot first (the prefix cache's checkpoint)."""
+        v, self._verify = self._verify, None
+        if v is None:
+            return
+        last, track = [int(s) for s in steps.tolist()], [int(s) for s in track_steps.tolist()]
+        for i, (row, start) in enumerate(zip(v.rows, v.starts, strict=True)):
+            if track[i] >= 0:
+                dst = v.tracks.get(row)
+                if dst is None:
+                    raise RuntimeError(f"row {row} tracks a checkpoint in a verify step but has no StateTrack slot")
+                self._copy_slot(v.slots[i], dst)
+                v.rewind(self, i, dst, start + track[i])
+            if last[i] < v.tokens - 1:
+                v.rewind(self, i, v.slots[i], start + last[i])
+
+    def _copy_slot(self, src: int, dst: int) -> None:
+        for layer in range(self.cfg.num_hidden_layers):
+            for buf in self.slots.bind(layer).buffers().values():
+                buf[dst] = buf[src]
 
     def set_yoco_paged_consumer(self, value: Any) -> None:
         self.yoco_paged_consumer = bool(value)
@@ -1159,6 +1287,8 @@ class Layers:
         else:
             lay = self.layout
             assert isinstance(lay, Layout)
+            if self._verify is not None:
+                self._verify.compressed = compressed
             earlier = tail[slot[:, None], lay.ngram.clamp_max(ng - 2)]
             tokens = torch.where(lay.ngram_from == 0, compressed[lay.ngram.clamp_max(compressed.shape[0] - 1)],
                                  torch.where(lay.ngram_from == 1, earlier, pad))
@@ -1560,6 +1690,8 @@ class Layers:
                         fc.to(torch.int32).contiguous(), dc.to(torch.int32).contiguous())
                 first_c, dest = comp_dest
             else:
+                if self._verify is not None:
+                    self._verify.pooled[layer] = (score, kv)
                 if self._snapshot is not None:
                     cs = self._snapshot.cstate.get(state.shape[1])
                     if cs is not None:

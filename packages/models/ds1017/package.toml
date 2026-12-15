@@ -1,6 +1,6 @@
 [package]
 name = "ds1017"
-version = "0.2.0"
+version = "0.3.0"
 category = "model"
 description = "DeepSeek-V4.1 (DS1017) compressed-KV, sliding-window, Engram, FP8/FP4 MoE model with EP and EPLB."
 tags = ["deepseek", "ds1017", "dsv4", "moe", "fp4", "fp8", "engram", "swa", "yoco"]
@@ -29,7 +29,7 @@ units_root = "units"
 recipe = "recipe.py"
 
 [verify]
-pytest = ["tests/test_ds1017.py"]
+pytest = ["tests/test_ds1017.py", "tests/test_dspark.py"]
 
 [adapt]
 design = "DESIGN.md"

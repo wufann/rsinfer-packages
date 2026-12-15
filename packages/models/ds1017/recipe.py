@@ -141,8 +141,10 @@ def random_tensors(cfg: dict[str, Any], seed: int) -> dict[str, Any]:
     bf16("head.weight", matrix(c.vocab_size, dim))
     bf16("norm.weight", vector(dim))
     primes, offsets, _ = engram_layout(c)
-    for i in range(c.num_hidden_layers):
-        p = f"layers.{i}."
+    n = c.num_hidden_layers
+    for i in [*range(n), *c.draft_layers]:
+        p = f"layers.{i}." if i < n else f"mtp.{i - n}."
+        experts = c.n_routed_experts if i < n else c.dspark_n_routed_experts
         fp8(p + "attn.wq_a", c.q_lora_rank, dim)
         fp8(p + "attn.wq_b", heads * hd, c.q_lora_rank)
         fp8(p + "attn.wkv", hd, dim)
@@ -163,12 +165,12 @@ def random_tensors(cfg: dict[str, Any], seed: int) -> dict[str, Any]:
             bf16(p + "attn.indexer.weights_proj.weight", matrix(c.index_n_heads, dim))
         bf16(p + "attn_norm.weight", vector(dim))
         bf16(p + "ffn_norm.weight", vector(dim))
-        bf16(p + "ffn.gate.weight", matrix(c.n_routed_experts, dim))
-        out[p + "ffn.gate.bias"] = 0.1 * torch.randn(c.n_routed_experts, generator=g)
-        for m, (n, k) in (("w1", (inter, dim)), ("w2", (dim, inter)), ("w3", (inter, dim))):
-            fp8(p + f"ffn.shared_experts.{m}", n, k)
-            for e in range(c.n_routed_experts):
-                weight, scale = ops.quantize_fp4(matrix(n, k))
+        bf16(p + "ffn.gate.weight", matrix(experts, dim))
+        out[p + "ffn.gate.bias"] = 0.1 * torch.randn(experts, generator=g)
+        for m, (rows, k) in (("w1", (inter, dim)), ("w2", (dim, inter)), ("w3", (inter, dim))):
+            fp8(p + f"ffn.shared_experts.{m}", rows, k)
+            for e in range(experts):
+                weight, scale = ops.quantize_fp4(matrix(rows, k))
                 out[p + f"ffn.experts.{e}.{m}.weight"] = weight.view(torch.int8)
                 out[p + f"ffn.experts.{e}.{m}.scale"] = scale.view(torch.float8_e8m0fnu)
         mix = (2 + c.hc_mult) * c.hc_mult
@@ -187,6 +189,14 @@ def random_tensors(cfg: dict[str, Any], seed: int) -> dict[str, Any]:
             fp8(p + "engram.wkv", dim * (c.hc_mult + 1), c.engram_hash_cols * c.engram_head_dim)
             bf16(p + "engram.q_weight", 1 + 0.1 * torch.randn(c.hc_mult, dim, generator=g))
             bf16(p + "engram.k_weight", 1 + 0.1 * torch.randn(c.hc_mult, dim, generator=g))
+    if c.dspark:  # DSpark's projection of the target layers' states, and its heads (``DSparkBlock``)
+        first, last = "mtp.0.", f"mtp.{c.num_nextn_predict_layers - 1}."
+        fp8(first + "main_proj", dim, dim * len(c.dspark_target_layer_ids))
+        bf16(first + "main_norm.weight", vector(dim))
+        bf16(last + "norm.weight", vector(dim))
+        bf16(last + "markov_head.embed.weight", torch.randn(c.vocab_size, c.dspark_markov_rank, generator=g))
+        bf16(last + "markov_head.head.weight", matrix(c.vocab_size, c.dspark_markov_rank))
+        bf16(last + "confidence_head.proj.weight", matrix(1, dim + c.dspark_markov_rank))
     return out
 
 
