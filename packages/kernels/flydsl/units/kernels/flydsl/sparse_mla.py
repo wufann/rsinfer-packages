@@ -117,7 +117,8 @@ def launcher(maxk: int) -> Any:
 
         def dma_block(b: Any, slot: Any) -> None:
             """Block ``b``'s keys 8 ``wid`` .. 8 ``wid`` + 7 into ring slot ``slot``, a row an instruction:
-            each lane brings 16 bytes, to M0 + 16 x lane."""
+            each lane brings 16 bytes, to M0 + 16 x lane. One wait state between writing M0 and the DMA
+            that reads it (a hazard on gfx950: the s_nop)."""
             ids = ids8(fx.Index(b) * BN + wid * 8)
             for j in range_constexpr(8):
                 kid = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(ids[j]).ir_value()))
@@ -127,7 +128,7 @@ def launcher(maxk: int) -> Any:
                                         fx.AddressSpace.Shared)
                 vofs = kid * (D * 2) + fx.Int32(lane * 16)
                 llvm.InlineAsmOp(None, [lds_p, vofs.ir_value(), s_rsrc, zero.ir_value()],
-                                 "s_mov_b32 m0, $0\n\tbuffer_load_dwordx4 $1, $2, $3 offen lds", "s,v,s,s",
+                                 "s_mov_b32 m0, $0\n\ts_nop 0\n\tbuffer_load_dwordx4 $1, $2, $3 offen lds", "s,v,s,s",
                                  has_side_effects=True)
 
         # this wave's 16 heads of the query, the scores' B operand: lane (n, g) holds values 32 s + 8 g .. + 7
