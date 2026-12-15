@@ -45,6 +45,11 @@ STEP_ROWS = 256
 MORI_GROUP = "rsinfer.mori"
 """The name the comm group's process group is registered under for mori's symmetric heap."""
 
+INDEX_SCORES = 1 << 26
+"""Scores ``index_topk`` holds at once: a prefill chunk's queries over a long row's latents are scored and
+chosen in blocks of queries (``[queries, width]`` fp32 and the sort's copies, about 1.3 GiB), not all at
+once (8192 queries over a 128K-token row's 32K latents took 6 GiB more)."""
+
 
 class Backend:
     """The DS 1017 definitions on the given library kernels: an attribute of each definition's name
@@ -194,10 +199,22 @@ class Backend:
         (``indexer``); the choice ``compose``'s. The reference scores each row over its own latents: what
         it gives a query is the same (the rest of the width is never chosen), so the result is too."""
         width = min(longest, int((ke - ks).max().item())) if ks.numel() else 0
-        score = indexer.scores_rows(q_data, q_scales, weights, k_data, k_scales, ks, ke, width)
-        best, chosen = compose.choose(self.pieces, score, (ke - ks)[:, None].long(), topk, mode, candidates,
-                                      topk_blocks, block)
-        return torch.where(best >= 0, best + ks[:, None].long(), compose.NONE), chosen
+        n = q_data.shape[0]
+        blocks = max(1, -(-n * width // INDEX_SCORES))
+        step = max(1, -(-n // blocks))  # even blocks: one of under 64 queries would score in another kernel
+        bests: list[torch.Tensor] = []
+        chosens: list[torch.Tensor] = []
+        for a in range(0, max(n, 1), step):  # queries are independent: blocks of them choose as all at once
+            b = min(n, a + step)
+            score = indexer.scores_rows(q_data[a:b], q_scales[a:b], weights[a:b], k_data, k_scales, ks[a:b], ke[a:b],
+                                        width)
+            best, chosen = compose.choose(self.pieces, score, (ke[a:b] - ks[a:b])[:, None].long(), topk, mode,
+                                          None if candidates is None else candidates[a:b], topk_blocks, block)
+            bests.append(torch.where(best >= 0, best + ks[a:b, None].long(), compose.NONE))
+            if chosen is not None:
+                chosens.append(chosen)
+        best = bests[0] if len(bests) == 1 else torch.cat(bests)
+        return best, (None if not chosens else chosens[0] if len(chosens) == 1 else torch.cat(chosens))
 
     def index_topk_paged(self, q_data: torch.Tensor, q_scales: torch.Tensor, weights: torch.Tensor,
                          cache: torch.Tensor, entries: int, block_table: torch.Tensor, lens: torch.Tensor, width: int,
