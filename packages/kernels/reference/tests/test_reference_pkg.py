@@ -82,3 +82,14 @@ def test_reference_kernel_unit_loads_reloads_and_unloads_cleanly() -> None:
 def test_reference_kernel_unit_passes_manifest_rules() -> None:
     errors, _ = check_tree(ENGINE, None, FrameworkModules.default())
     assert [e for e in errors if e.subject in (CATALOG, REFERENCE)] == []
+
+
+def test_sampling_leaves_fp32_inference_logits_as_they_are() -> None:
+    """A model that returns fp32 logits made under ``inference_mode``: the temperature does not
+    write them (an in-place update of an inference tensor fails outside that mode)."""
+    with torch.inference_mode():
+        logits = torch.randn(2, 50)
+    before = logits.clone()
+    out = ops.sample(logits, [0.7, 1.0], [1.0, 0.9], [-1, 5], [1, 2], [3, 4])
+    assert out.dtype == torch.int32 and out.shape == (2,) and torch.equal(logits, before)
+    assert torch.equal(out, ops.sample(logits, [0.7, 1.0], [1.0, 0.9], [-1, 5], [1, 2], [3, 4]))

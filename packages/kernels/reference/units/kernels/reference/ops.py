@@ -730,7 +730,8 @@ def sample(logits: torch.Tensor, temperatures: Sequence[float], top_ps: Sequence
     temps = [1.0 if 0 <= t < SAMPLING_EPS else float(t) for t in temperatures]
     ks = [1 if 0 <= t < SAMPLING_EPS else (TOP_K_ALL if k == -1 else int(k)) for t, k in zip(temperatures, top_ks)]
     device = logits.device
-    logits = logits.float().div_(_on_device(temps, torch.float32, device).view(-1, 1))
+    # Out of place: fp32 logits come back from .float() as they are, the caller's (an inference tensor).
+    logits = logits.float() / _on_device(temps, torch.float32, device).view(-1, 1)
     probs = torch.softmax(logits, dim=-1)
     seed = _on_device(seeds, torch.int64, device)
     pos = _on_device(positions, torch.int64, device)
