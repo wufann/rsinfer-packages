@@ -1,6 +1,6 @@
 [package]
 name = "hicache"
-version = "0.1.0"
+version = "0.1.1"
 category = "feature"
 description = "Hierarchical prefix cache worker host-memory tier (L2) and Mooncake Store client (L3) (state.host_cache@1)."
 tags = ["feature", "hicache", "cache", "l2", "mooncake", "prefix-cache"]
@@ -8,7 +8,7 @@ tags = ["feature", "hicache", "cache", "l2", "mooncake", "prefix-cache"]
 [compat]
 rsinfer = ">=0.1.0,<1.0.0"
 python = ">=3.12"
-devices = ["cpu", "cuda"]
+devices = ["cpu", "cuda", "rocm"]
 
 [provides]
 services = ["state.host_cache@1"]
