@@ -1,0 +1,25 @@
+[package]
+name = "policy-lpm"
+version = "0.1.0"
+category = "policy"
+description = "Longest-prefix-match waiting-request ordering policy (policy.order@1), SGLang's lpm."
+tags = ["policy", "scheduler", "lpm", "prefix-cache"]
+
+[compat]
+rsinfer = ">=0.1.0,<1.0.0"
+python = ">=3.12"
+devices = ["cpu", "cuda", "rocm"]
+
+[provides]
+services = ["policy.order@1"]
+capabilities = ["policy.order@1"]
+
+[requires]
+packages = []
+capabilities = []
+
+[entry]
+units_root = "units"
+
+[verify]
+pytest = ["tests/test_lpm.py"]

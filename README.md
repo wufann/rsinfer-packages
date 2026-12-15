@@ -14,7 +14,7 @@ Each package under `packages/` is a self-contained bundle (`package.toml`, `unit
 | **Features (1)** | `hicache` (worker L2 CPU host prefix cache + Mooncake L3 store) |
 | **States (4)** | `state-kv-paged`, `state-gdn-slots`, `state-swa-slots`, `state-expert-placement` |
 | **Layers (2)** | `layers-common`, `layers-std` |
-| **Policies (3)** | `policy-fcfs`, `policy-prefill-first`, `policy-eplb` |
+| **Policies (4)** | `policy-fcfs`, `policy-lpm`, `policy-prefill-first`, `policy-eplb` |
 | **Kernels (10)** | `kernels-reference`, `kernels-cuda`, `kernels-triton`, `kernels-flashinfer`, `kernels-torch-graph`, `kernels-ds1017`, `kernels-ergo`, `kernels-ergo-gpu`, `kernels-tilelang`, `kernels-deepinfer` |
 
 ## Usage

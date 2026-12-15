@@ -14,7 +14,7 @@
 | **特性（1）** | `hicache`（worker 侧 L2 主机内存前缀缓存 + Mooncake L3 共享缓存） |
 | **状态（4）** | `state-kv-paged`、`state-gdn-slots`、`state-swa-slots`、`state-expert-placement` |
 | **层（2）** | `layers-common`、`layers-std` |
-| **策略（3）** | `policy-fcfs`、`policy-prefill-first`、`policy-eplb` |
+| **策略（4）** | `policy-fcfs`、`policy-lpm`、`policy-prefill-first`、`policy-eplb` |
 | **算子库（10）** | `kernels-reference`、`kernels-cuda`、`kernels-triton`、`kernels-flashinfer`、`kernels-torch-graph`、`kernels-ds1017`、`kernels-ergo`、`kernels-ergo-gpu`、`kernels-tilelang`、`kernels-deepinfer` |
 
 ## 使用方式

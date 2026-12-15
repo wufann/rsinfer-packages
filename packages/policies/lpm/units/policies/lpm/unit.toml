@@ -1,0 +1,8 @@
+[unit]
+id = "policies.lpm"
+kind = "logic"
+process = ["sched"]
+entry = "policies.lpm.unit:Unit"
+
+[provides]
+services = ["policy.order@1"]
