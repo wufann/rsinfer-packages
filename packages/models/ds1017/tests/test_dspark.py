@@ -91,7 +91,7 @@ def test_greedy_tokens_with_dspark_are_the_tokens_without_it(model: tuple[dict[s
     d = BLOCK + 1
     pages = list(range(-(-len(PROMPT) // page)))
     plan = BatchPlan(Column.of("i32", [0]), Column.of("i32", [len(PROMPT)]), Column.of("i32", [0]),
-                     Column.of("i64", PROMPT), Column.of("u8", [0]), "prefill", 0, 0,
+                     Column.of("i64", PROMPT), Column.of("u8", [0]), "prefill", 0, d,  # as the scheduler plans
                      next_tokens=Column.of("i64", [-1]), prompt_lengths=Column.of("i32", [len(PROMPT)]))
     state = StateOps([StateAssign("kv.paged", Column.of("i32", [0]), *ragged("i32", [pages])),
                       StateAssign("swa.slots", Column.of("i32", [0]), *ragged("i32", [[0]]))], [], [])

@@ -690,7 +690,7 @@ class Layers:
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
         self._sync_flags()
         self._verify = None
-        if plan.draft_tokens:
+        if plan.draft_tokens and key.phase == "decode":  # a prefill's plan names the draft tokens too
             if key.bucket:
                 raise ValueError("layers.ds1017 verifies drafts in eager steps only (no verify graphs yet)")
             # A verify step is laid out on the host as a chunk of each row (DSpark's drafts after its last
@@ -700,7 +700,7 @@ class Layers:
             self.batch_tables = batch.binding.buffers()
             self._verify = Verify.before(self, batch, plan)
             self._snapshot = None
-            self._prepare_laid_out(plan, has_yoco=False)
+            self._prepare_laid_out(plan, has_yoco=False, verify=True)
             return
         self.table = GRAPH if key.bucket else key.phase
         self.bucket = key.bucket
@@ -764,7 +764,7 @@ class Layers:
         else:
             self._prepare_laid_out(plan, has_yoco)
 
-    def _prepare_laid_out(self, plan: BatchPlan, has_yoco: bool) -> None:
+    def _prepare_laid_out(self, plan: BatchPlan, has_yoco: bool, verify: bool = False) -> None:
         """A step laid out on the host: prefill chunks, decoding rows among them, a verify step's rows."""
         device = self.batch_tables["req_to_token"].device
         rows = [int(r) + 1 for r in plan.rows.values()]
@@ -777,7 +777,7 @@ class Layers:
         self.decode_rows = None
         self.decode_valid = None
         # In a mixed step, a row that goes on from the token it sampled is decoding.
-        decoding = [bool(f) and n == 1 and not plan.draft_tokens
+        decoding = [bool(f) and n == 1 and not verify
                     for f, n in zip(plan.from_previous.values(), counts, strict=True)]
         self.layout = self.lay_out(rows, counts, starts, decoding, device)
         if has_yoco:
