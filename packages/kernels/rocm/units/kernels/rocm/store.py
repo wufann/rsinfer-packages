@@ -220,8 +220,8 @@ def _load_kernel(cache_ptr, src_ptr, dst_ptr, out_ptr, stride_c, stride_o, D: tl
         at = D - 64 + 2 * (cols - (D - 64))
         lo = tl.load(row + at, mask=~nope, other=0).to(tl.uint16)
         hi = tl.load(row + at + 1, mask=~nope, other=0).to(tl.uint16)
-        r = (lo | (hi << 8)).to(tl.bfloat16, bitcast=True).to(tl.float32)
-        v = tl.where(nope, v, r)
+        rotary = (lo | (hi << 8)).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        v = tl.where(nope, v, rotary)
         s = tl.where(nope, s, 1.0)
     elif LATENT:  # D / 2 bytes of e2m1 pairs (the low nibble first), then an e4m3 scale per 16 values
         b = tl.load(row + cols // 2).to(tl.int32)
