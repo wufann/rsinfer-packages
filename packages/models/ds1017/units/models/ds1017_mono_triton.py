@@ -17,6 +17,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -101,4 +102,175 @@ def post_gate(x: torch.Tensor | None, residual: torch.Tensor, post: torch.Tensor
     cs = comb.contiguous().float() if has_post and comb is not None else qk
     _post_gate_kernel[(n, hc)](xs, residual, ps, cs, kv, qk, out, dim, eps, dim ** -0.5, HC=hc, BLOCK=1024,
                                HAS_POST=has_post, num_warps=4)
+    return out
+
+
+@triton.jit
+def _compress_kernel(score_ptr, kv_ptr, state_ptr, slot_ptr, pos_ptr, out_ptr, dim, ring, stride_slot,
+                     stride_in, RATIO: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
+    d = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = d < dim
+    s = tl.load(slot_ptr + t).to(tl.int64)
+    pos = tl.load(pos_ptr + t).to(tl.int64)
+    base = state_ptr + s * stride_slot
+    # the token into its entry of the ring (score, then kv); its own member is taken from registers, the
+    # group's earlier ones read from the ring
+    sc = tl.load(score_ptr + t * stride_in + d, mask=m, other=0.0)
+    kv = tl.load(kv_ptr + t * stride_in + d, mask=m, other=0.0)
+    tl.store(base + ((pos % ring) * 2) * dim + d, sc, mask=m)
+    tl.store(base + ((pos % ring) * 2 + 1) * dim + d, kv, mask=m)
+    first = pos // RATIO * RATIO
+    top = tl.full((BLOCK,), float("-inf"), dtype=tl.float32)
+    for i in tl.static_range(RATIO):
+        own = first + i == pos
+        at = ((first + i) % ring) * 2
+        top = tl.maximum(top, tl.where(own, sc, tl.load(base + at * dim + d, mask=m & ~own, other=0.0)))
+    total = tl.zeros((BLOCK,), dtype=tl.float32)
+    for i in tl.static_range(RATIO):
+        own = first + i == pos
+        at = ((first + i) % ring) * 2
+        total += tl.exp(tl.where(own, sc, tl.load(base + at * dim + d, mask=m & ~own, other=0.0)) - top)
+    out = tl.zeros((BLOCK,), dtype=tl.float32)
+    for i in tl.static_range(RATIO):
+        own = first + i == pos
+        at = ((first + i) % ring) * 2
+        p = tl.exp(tl.where(own, sc, tl.load(base + at * dim + d, mask=m & ~own, other=0.0)) - top) / total
+        out += tl.where(own, kv, tl.load(base + (at + 1) * dim + d, mask=m & ~own, other=0.0)) * p
+    tl.store(out_ptr + t * dim + d, out.to(tl.bfloat16), mask=m)
+
+
+def compress_decode(score: torch.Tensor, kv: torch.Tensor, state: torch.Tensor, slot: torch.Tensor,
+                    positions: torch.Tensor, ratio: int) -> torch.Tensor:
+    """``compose.compress_decode`` with ``common.pool`` for one token a row: each token (at ``positions``) into its
+    row's ring ``state`` ``[slots, ring, 2, dim]`` fp32 (score, then kv), then the group it completes pooled (the
+    softmax of the members' scores weighting their kv, per dim): ``[tokens, dim]`` bf16, unspecified for a token
+    that completes no group. Rows of several tokens a step would race: not for them."""
+    n, dim = kv.shape
+    out = torch.empty((n, dim), dtype=torch.bfloat16, device=kv.device)
+    if n == 0:
+        return out
+    assert score.stride() == kv.stride() and kv.stride(-1) == 1 and state.is_contiguous()
+    _compress_kernel[(n, triton.cdiv(dim, 256))](score, kv, state, slot.contiguous(), positions.contiguous(), out, dim,
+                                                state.shape[1], state.stride(0), kv.stride(0), RATIO=ratio, BLOCK=256,
+                                                num_warps=2)
+    return out
+
+
+@triton.jit
+def _fp4_round(v):
+    """To the nearest e2m1 value, ties to even, keeping ``v``'s sign (``formats.to_fp4``; kernels-rocm's store)."""
+    a = tl.abs(v)
+    step = tl.where(a < 2.0, 0.5, tl.where(a < 4.0, 1.0, 2.0))
+    r = libdevice.rint(a / step) * step
+    return tl.where(v.to(tl.int32, bitcast=True) < 0, -r, r)
+
+
+@triton.jit
+def _pow2_ceil(t):
+    bits = t.to(tl.int32, bitcast=True)
+    exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+    return (exponent << 23).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _fp4_values(bytes_):
+    codes = tl.join(bytes_ & 0xF, bytes_ >> 4).reshape(bytes_.shape[0], bytes_.shape[1] * 2)
+    magnitude = codes & 7
+    value = tl.where(magnitude < 2, magnitude.to(tl.float32) * 0.5,
+                     (1.0 + (magnitude & 1).to(tl.float32) * 0.5) * tl.exp2(((magnitude >> 1) - 1).to(tl.float32)))
+    return tl.where((codes & 8) != 0, -value, value)
+
+
+@triton.jit
+def _index_scores_kernel(iq_ptr, w_ptr, cs_ptr, pos_ptr, cache_ptr, table_ptr, lens_ptr, cand_ptr, out_ptr, width,
+                         w_scale, stride_iq, stride_w, stride_cs, stride_table, stride_cand, stride_out,
+                         HEADS: tl.constexpr, DIM: tl.constexpr, ROTARY: tl.constexpr, ENTRIES: tl.constexpr,
+                         BLOCK: tl.constexpr, CBLOCK: tl.constexpr, CAND: tl.constexpr):
+    """``quant_index_q`` and ``indexer.scores_paged`` (bounded) in one: each program rotates its query's heads
+    (the last ``ROTARY`` values, rounded to bf16 as the store rounds them) and quantizes them to FP4 per 32 with
+    power-of-two scales, the values the reference's records hold; scores its ``BLOCK`` keys; the head weights
+    ``w * w_scale`` rounded to bf16 as the bf16 product is. ``CAND``: keys outside the row's candidate blocks
+    (``cand_ptr`` a byte a block of ``CBLOCK``) score ``-inf``."""
+    i = tl.program_id(0)
+    tile = tl.program_id(1)
+    length = tl.load(lens_ptr + i)
+    if tile * BLOCK >= length:
+        return
+    heads = tl.arange(0, HEADS)
+    half = tl.arange(0, DIM // 2)
+    groups = tl.arange(0, DIM // 32)
+    # the query: [HEADS, DIM / 2] pairs (re, im), rotated on the last ROTARY / 2 pairs
+    re = tl.load(iq_ptr + i * stride_iq + heads[:, None] * DIM + 2 * half[None, :]).to(tl.float32)
+    im = tl.load(iq_ptr + i * stride_iq + heads[:, None] * DIM + 2 * half[None, :] + 1).to(tl.float32)
+    pos = tl.load(pos_ptr + i).to(tl.int64)
+    first = half - (DIM - ROTARY) // 2
+    rotated = first >= 0
+    cos = tl.load(cs_ptr + pos * stride_cs + first, mask=rotated, other=1.0)
+    sin = tl.load(cs_ptr + pos * stride_cs + ROTARY // 2 + first, mask=rotated, other=0.0)
+    new_re = tl.where(rotated[None, :], re * cos[None, :] - im * sin[None, :], re)
+    new_im = tl.where(rotated[None, :], re * sin[None, :] + im * cos[None, :], im)
+    v = tl.join(new_re, new_im).reshape(HEADS, DIM).to(tl.bfloat16).to(tl.float32)
+    blocks = v.reshape(HEADS * DIM // 32, 32)
+    scale = _pow2_ceil(tl.maximum(tl.max(tl.abs(blocks), axis=1), 6.0 * 2.0 ** -126) * (1.0 / 6.0))
+    q = (_fp4_round(tl.clamp(blocks / scale[:, None], -6.0, 6.0)) * scale[:, None]).reshape(HEADS, DIM)
+    q = q.to(tl.bfloat16)
+    weight = (tl.load(w_ptr + i * stride_w + heads).to(tl.float32) * w_scale).to(tl.bfloat16).to(tl.float32)
+    j = tile * BLOCK + tl.arange(0, BLOCK)
+    reached = (j < length) & (j < width)
+    if CAND:
+        reached = reached & (tl.load(cand_ptr + i * stride_cand + j // CBLOCK, mask=reached, other=0) != 0)
+    page = tl.load(table_ptr + i * stride_table + j // ENTRIES, mask=reached, other=0).to(tl.int64)
+    base = page * (ENTRIES * (DIM // 2 + DIM // 32))
+    entry = j % ENTRIES
+    kb = tl.load(cache_ptr + base[:, None] + entry[:, None] * (DIM // 2) + half[None, :], mask=reached[:, None], other=0)
+    ks = tl.load(cache_ptr + base[:, None] + ENTRIES * (DIM // 2) + entry[:, None] * (DIM // 32) + groups[None, :],
+                 mask=reached[:, None], other=127)
+    k = (_fp4_values(kb).reshape(BLOCK, DIM // 32, 32) * tl.exp2(ks.to(tl.float32) - 127.0)[:, :, None]).reshape(
+        BLOCK, DIM).to(tl.bfloat16)
+    score = tl.dot(q, tl.trans(k)).to(tl.bfloat16).to(tl.float32)
+    score = (tl.maximum(score, 0.0) * weight[:, None]).to(tl.bfloat16).to(tl.float32)
+    total = tl.sum(score, axis=0).to(tl.bfloat16).to(tl.float32)
+    tl.store(out_ptr + i * stride_out + j, tl.where(reached, total, float("-inf")), mask=j < width)
+
+
+def index_scores(iq: torch.Tensor, weights: torch.Tensor, w_scale: float, cos_sin: torch.Tensor,
+                 positions: torch.Tensor, cache: torch.Tensor, entries: int, table: torch.Tensor, lens: torch.Tensor,
+                 out: torch.Tensor, candidates: torch.Tensor | None, cblock: int, rotary: int) -> torch.Tensor:
+    """Each query's scores into ``out`` ``[n, width]`` (a view of rows 16-byte aligned) up to its length (the rest
+    left as they were): ``iq`` ``[n, heads * dim]`` bf16 the indexer's queries before rotation, ``weights``
+    ``[n, heads]`` its head weights before ``w_scale``, ``cache`` its keys' pages (``formats.key_sections``),
+    ``candidates`` ``[n, blocks]`` bytes (nonzero: a candidate block of ``cblock`` keys) or None."""
+    n, width = out.shape
+    heads = weights.shape[1]
+    dim = iq.shape[1] // heads
+    if n == 0 or width == 0:
+        return out
+    iq, weights = iq.contiguous(), weights.contiguous()
+    table = table if table.stride(-1) == 1 else table.contiguous()
+    cand = candidates if candidates is not None else lens
+    _index_scores_kernel[(n, triton.cdiv(width, 64))](
+        iq, weights, cos_sin, positions, cache.view(torch.uint8), table, lens, cand, out, width, w_scale,
+        iq.stride(0), weights.stride(0), cos_sin.stride(0), table.stride(0),
+        candidates.stride(0) if candidates is not None else 0, out.stride(0),
+        HEADS=heads, DIM=dim, ROTARY=rotary, ENTRIES=entries, BLOCK=64, CBLOCK=cblock, CAND=candidates is not None,
+        num_warps=1 if heads <= 32 else 4)
+    return out
+
+
+@triton.jit
+def _candidate_bitmap_kernel(ids_ptr, out_ptr, count, stride_ids, stride_out, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64)
+    for c0 in range(0, count, BLOCK):
+        c = c0 + tl.arange(0, BLOCK)
+        ids = tl.load(ids_ptr + i * stride_ids + c, mask=c < count, other=-1)
+        tl.store(out_ptr + i * stride_out + ids, tl.full((BLOCK,), 1, dtype=tl.uint8), mask=ids >= 0)
+
+
+def candidate_bitmap(ids: torch.Tensor, blocks: int) -> torch.Tensor:
+    """A byte a block ``[n, blocks]``, 1 for the candidate blocks ``ids`` ``[n, k]`` (``-1``: none) of each row."""
+    n, k = ids.shape
+    out = torch.zeros((n, blocks), dtype=torch.uint8, device=ids.device)
+    if n:
+        _candidate_bitmap_kernel[(n,)](ids.contiguous(), out, k, k, blocks, BLOCK=1024, num_warps=4)
     return out

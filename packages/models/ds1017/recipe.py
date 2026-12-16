@@ -48,7 +48,7 @@ def add_arguments(group: argparse._ArgumentGroup) -> None:
                        "scheduling domain; each rank holds its share of the heads and of every expert (default 1: "
                        "data parallel ranks, experts split among them)")
     group.add_argument("--mono", action="store_true",
-                       help="dsv4.mono: decode steps on the AMD monokernel (with --tp 2 or 4 and --ds-backend aiter; "
+                       help="dsv4.mono: decode steps on the AMD monokernel (with --tp 2 or 4 and --ds-backend aiter or flydsl; "
                        "implies --kv-layout v4)")
     group.add_argument("--kv-layout", default="deepinfer", choices=("deepinfer", "v4"),
                        help="dsv4.kv_layout: the window's and compressed latents' records (v4: SGLang's fp8_ds_mla, which "
@@ -81,8 +81,8 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     spare = SLOT_SPARE if str(getattr(args, "speculative_algorithm", "") or "").lower() == "dspark" else 0
     mono = getattr(args, "mono", False)
     layout = "v4" if mono else getattr(args, "kv_layout", "deepinfer")
-    if mono and (getattr(args, "tp", 1) not in (2, 4) or args.ds_backend != "aiter"):
-        raise SystemExit("--mono needs --tp 2 or 4 and --ds-backend aiter")
+    if mono and (getattr(args, "tp", 1) not in (2, 4) or args.ds_backend not in ("aiter", "flydsl")):
+        raise SystemExit("--mono needs --tp 2 or 4 and --ds-backend aiter or flydsl")
     decls = states(model_cfg, args.page_size, spare, layout)
     clip = getattr(args, "yoco_clip", 0)
     mask = getattr(args, "yoco_mask", False)

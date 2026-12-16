@@ -40,12 +40,16 @@ def region(name: str) -> Any:
 class Mono:
     """One rank's monokernel launches and the layers' tensors they read."""
 
-    def __init__(self, layers: Any, tp: int, rank: int, device: torch.device) -> None:
+    def __init__(self, layers: Any, tp: int, rank: int, device: torch.device, shuffled: bool = False) -> None:
         from sgl_amd_mono.deepseek_v41.gfx950.runner import DSV41MonoRunner  # pyright: ignore[reportMissingImports]
 
         self.layers, self.tp, self.rank = layers, tp, rank
         # group None: torch.distributed's default (gloo) group, every rank: the peer handles' exchange
-        self.runner = DSV41MonoRunner(tp, rank, None, device, shuffled=False)
+        self.shuffled = shuffled
+        """The dense FP8 weights in aiter's (16, 16) preshuffle (``dense.layout``, the flydsl backend's): K1 and K2
+        read wqkv, wq_b and wo_b so (as SGLang's ``a8w8_blockscale_bpreshuffle`` leaves them), and the shared
+        expert row-major (a copy)."""
+        self.runner = DSV41MonoRunner(tp, rank, None, device, shuffled=shuffled)
         self.runner.token_par_on = False  # a rank computes every row: no gather after the last layer
         self.generation: tuple[int, int] | None = None
         self.tensors: list[tuple[Any, Any, Any]] = []
@@ -110,8 +114,9 @@ class Mono:
                     w13_s=w["ffn.experts.w13.packed"].view(experts * w13.shape[1], -1),
                     w2=w2.view(torch.float4_e2m1fn_x2),
                     w2_s=w["ffn.experts.w2.packed"].view(experts * w2.shape[1], -1),
-                    sgu=w["ffn.shared_experts.w13.weight"].view(E4M3), sgu_s=w["ffn.shared_experts.w13.scale"],
-                    sw2=w["ffn.shared_experts.w2.weight"].view(E4M3), sw2_s=w["ffn.shared_experts.w2.scale"])
+                    sgu=self.row_major(w["ffn.shared_experts.w13.weight"]).view(E4M3),
+                    sgu_s=w["ffn.shared_experts.w13.scale"],
+                    sw2=self.row_major(w["ffn.shared_experts.w2.weight"]).view(E4M3), sw2_s=w["ffn.shared_experts.w2.scale"])
                 ffn.check(self.tp, experts)
                 out.append((k1, k2, ffn))
             # Engram's q and k weights multiplied, as its gate takes them
@@ -126,6 +131,16 @@ class Mono:
         return out
 
     # ------------------------------------------------------------------ the step
+
+    def row_major(self, weight: torch.Tensor) -> torch.Tensor:
+        """A dense FP8 weight row-major: itself, or a copy undoing the (16, 16) preshuffle
+        (``formats.dense_preshuffle``)."""
+        from kernels import ds1017_formats as formats
+
+        n, k = weight.shape
+        if not self.shuffled or not formats.preshuffle_fits(n, k):
+            return weight
+        return weight.view(n // 16, k // 32, 2, 16, 16).permute(0, 3, 1, 2, 4).reshape(n, k).contiguous()
 
     def keys(self, tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Each token's window as the launches take it: its ring rows oldest first ``[tokens, window]``
@@ -173,6 +188,40 @@ class Mono:
         x, res, post, comb = pending
         return ds1017_mono_triton.post_gate(x, res, post, comb, kv, self.qk[i], cfg.rms_norm_eps)
 
+    def compress(self, i: int, ratio: int, normed: torch.Tensor, w: Weights, pool: Weights, entries: int
+                 ) -> torch.Tensor | None:
+        """``Layers._compress`` of a decode step of one token a row, in fewer kernels: a ratio-one source's wkv and
+        its indexer's head weights in one GEMM (the weights returned), a pooling source's kv and gate in one fp32
+        GEMM and the ring's update and the pooling in one kernel (``ds1017_mono_triton.compress_decode``); then the
+        latent's and the index key's stores as the layers make them."""
+        from models import ds1017_mono_triton
+
+        L = self.layers
+        cfg, step = L.cfg, L.step
+        M = normed.shape[0]
+        linear = L.k("ds.linear@1")
+        raw_w = None
+        if ratio == 1:
+            wkv, widx = w["attn.compressor.wkv.weight"], w["attn.indexer.weights_proj.weight"]
+            out = linear(normed, L._merged_linear("c1_idx", wkv, widx))
+            pre, raw_w = out[:, :wkv.shape[0]], out[:, wkv.shape[0]:]
+            first_c, dest = step["pos32"][:M], step["tok_slot32"][:M]
+        else:
+            wkv, wgate = w["attn.compressor.wkv.weight"], w["attn.compressor.wgate.weight"]
+            kvg = linear(normed.float(), L._merged_linear("kv_gate", wkv, wgate))
+            kv, score = kvg[:, :wkv.shape[0]], kvg[:, wkv.shape[0]:]
+            state = L.slots.bind(i).buffers()["cstate"]
+            pre = ds1017_mono_triton.compress_decode(score, kv, state, step["slot32"][:M], step["pos32"][:M], ratio)
+            fc, dc = step["comp_dest", ratio]
+            first_c, dest = fc[:M], dc[:M]
+        store = L.k("ds.store_cache@1")
+        freqs, rd, eps = L.cos_sin(i, normed.device), cfg.qk_rope_head_dim, cfg.rms_norm_eps
+        latent = store(pre, w["attn.compressor.norm.weight"], eps, freqs, first_c, rd, pool["kv"], dest, L.lat_fmt,
+                       entries, True)
+        store(linear(latent, w["attn.indexer.wk.weight"]), w["attn.indexer.k_norm.weight"], eps, freqs, first_c, rd,
+              pool["ik"], dest, "key", entries)
+        return raw_w
+
     def sglang_topk(self) -> tuple[Any, Any]:
         """SGLang's ``select_candidate_blocks_hip`` and ``topk_transform_paged_hip``. Importing SGLang replaces
         ``triton.next_power_of_2`` with a plain function (``srt/utils/triton_utils.py``), and a kernel that calls
@@ -201,8 +250,7 @@ class Mono:
         choose in. Returns the table ``[rows, 512]`` int32 and each row's count."""
         from sgl_amd_mono.deepseek_v41.gfx950.attention.plan import TOPK  # pyright: ignore[reportMissingImports]
 
-        from kernels import ds1017_compose as compose
-        from kernels.rocm import indexer  # pyright: ignore[reportMissingImports]  (kernels-rocm: the aiter backend's)
+        from models import ds1017_mono_triton
 
         L = self.layers
         cfg, step = L.cfg, L.step
@@ -210,18 +258,20 @@ class Mono:
         source = cfg.kv_source(i)
         pool = L.kv.bind(source).buffers()
         entries = L.kv.page_size // ratio
+        raw_w = None
         if i == source and "compress" not in self.skip:
             with region("mono.compress"):
-                L._compress(i, normed, w, pool, entries)
+                if L.spare or step.get(("comp_dest", 2)) is None:  # rows of several tokens: the layers' own
+                    L._compress(i, normed, w, pool, entries)
+                else:
+                    raw_w = self.compress(i, ratio, normed, w, pool, entries)
         h, d, rd = cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim
-        prof = region("mono.index_q")
-        prof.__enter__()
-        iq = L.k("ds.linear_fp8@1")(qr, w["attn.indexer.wq_b.weight"], w["attn.indexer.wq_b.scale"],
-                                     w["attn.indexer.wq_b.packed"])
+        with region("mono.index_q"):
+            iq = L.k("ds.linear_fp8@1")(qr, w["attn.indexer.wq_b.weight"], w["attn.indexer.wq_b.scale"],
+                                         w["attn.indexer.wq_b.packed"])
+            if raw_w is None:
+                raw_w = L.k("ds.linear@1")(normed, w["attn.indexer.weights_proj.weight"])
         pos32 = step["pos32"][:M]
-        q_data, q_scales = L.k("ds.quant_index_q@1")(iq.unflatten(-1, (h, d)), L.cos_sin(i, device), pos32, rd)
-        weights = L.k("ds.linear@1")(normed, w["attn.indexer.weights_proj.weight"]) * (d ** -0.5 * h ** -0.5)
-        prof.__exit__(None, None, None)
         lens = self.lens.get(ratio)
         if lens is None and step.get(("lens32", ratio)) is not None:
             lens = self.lens[ratio] = step["lens32", ratio][:M]
@@ -229,23 +279,25 @@ class Mono:
             lens = self.lens[ratio] = torch.div(pos32 + 1, ratio, rounding_mode="floor").to(torch.int32).contiguous()
         width = L.extent[ratio]
         pages = step["pages32"][:M]
+        block = cfg.candidate_block_size
         # every reader stops at the row's length: the width rounds up to whole rows of 16 bytes for the top-k, and
         # of 4 candidate blocks' scores for the candidates' own top-k
         scores = torch.empty((M, max(64, -(-width // 64) * 64)), dtype=torch.float32, device=device)  # an empty one: stride 1
+        users = 0 <= cfg.candidate_source_layer_id < i and self.candidates is not None
         with region("mono.scores"):
             if "scores" not in self.skip:
-                indexer.scores_paged(q_data, q_scales, weights, pool["ik"], entries, pages, lens, width, bounded=True,
-                                     out=scores[:, :width])
+                # the query's rotation and FP4 quantization, the head weights' scale and the candidate blocks in the
+                # scores' kernel (``ds1017_mono_triton.index_scores``)
+                ds1017_mono_triton.index_scores(iq, raw_w, d ** -0.5 * h ** -0.5, L.cos_sin(i, device), pos32,
+                                                pool["ik"], entries, pages, lens, scores[:, :width],
+                                                self.candidates if users else None, block, rd)
         width = scores.shape[1]
         select_candidate_blocks_hip, topk_transform_paged_hip = self.sglang_topk()
         prof = region("mono.topk")
         prof.__enter__()
-        block = cfg.candidate_block_size
         if i == cfg.candidate_source_layer_id:
-            self.candidates = select_candidate_blocks_hip(scores, lens, topk_blocks=cfg.candidate_topk_blocks,
-                                                          block_size=block).ids
-        elif 0 <= cfg.candidate_source_layer_id < i and self.candidates is not None:
-            scores = scores.masked_fill(~compose.candidate_mask(self.candidates.long(), width, block), float("-inf"))
+            ids = select_candidate_blocks_hip(scores, lens, topk_blocks=cfg.candidate_topk_blocks, block_size=block).ids
+            self.candidates = ds1017_mono_triton.candidate_bitmap(ids, -(-width // block))
         table = torch.empty((M, TOPK), dtype=torch.int32, device=device)
         topk_transform_paged_hip(scores, lens, pages, table, entries, None)
         count = lens.clamp(max=TOPK)

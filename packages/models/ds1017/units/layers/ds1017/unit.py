@@ -697,10 +697,10 @@ class Layers:
     def mono_forward(self, model: Any, input_ids: torch.Tensor, positions: torch.Tensor, last_index: torch.Tensor,
                      captured: list[torch.Tensor] | None, weights: Sequence[Weights]) -> torch.Tensor:
         if self.mono is None:  # every rank at its first decode step (the peer memory's exchange)
-            if self.dense_layout() != formats.CHECKPOINT_DENSE or self.experts_layout() != formats.AITER_LAYOUT:
-                raise ValueError("dsv4.mono reads the dense FP8 weights row-major and the experts in aiter's layout: "
-                                 "dsv4.backend = aiter")
-            self.mono = ds1017_mono.Mono(self, self.tp, self.group.rank, input_ids.device)
+            if self.experts_layout() != formats.AITER_LAYOUT:
+                raise ValueError("dsv4.mono reads the experts in aiter's layout: dsv4.backend = aiter or flydsl")
+            self.mono = ds1017_mono.Mono(self, self.tp, self.group.rank, input_ids.device,
+                                         shuffled=self.dense_layout() == formats.PRESHUFFLED_DENSE)
         return self.mono.forward(model, input_ids, positions, last_index, captured, weights)
 
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
