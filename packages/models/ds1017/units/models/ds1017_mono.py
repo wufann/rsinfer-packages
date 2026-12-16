@@ -46,6 +46,9 @@ class Mono:
         self.tensors: list[tuple[Any, Any, Any]] = []
         self.timing = os.environ.get("RSI_MONO_TIMING") == "1" and not torch.cuda.is_current_stream_capturing()
         """Eager steps synchronized around each launch, the times printed (a diagnosis, not a mode to serve in)."""
+        self.profile_at = int(os.environ.get("RSI_MONO_PROFILE", "0"))
+        """``RSI_MONO_PROFILE=n``: the n-th eager step's device kernels, summed by name, printed (a diagnosis)."""
+        self.steps = 0
         self.capture: torch.Tensor | None = None
         """DSpark's captures ``[48, targets * dim]``: K1 writes each target layer's block."""
 
@@ -129,6 +132,30 @@ class Mono:
     def forward(self, model: Any, input_ids: torch.Tensor, positions: torch.Tensor, last_index: torch.Tensor,
                 captured: list[torch.Tensor] | None, weights: Sequence[Weights]) -> torch.Tensor:
         """``_forward`` of a decode step (``DeepseekV41ForCausalLM``): logits at ``last_index``."""
+        self.steps += 1
+        if self.steps != self.profile_at or torch.cuda.is_current_stream_capturing():
+            return self._forward(model, input_ids, positions, last_index, captured, weights)
+        from torch.profiler import ProfilerActivity, profile
+
+        torch.cuda.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            out = self._forward(model, input_ids, positions, last_index, captured, weights)
+            torch.cuda.synchronize()
+        events = [e for e in (prof.events() or []) if e.device_type.name == "CUDA"]
+        total: dict[str, list[float]] = {}
+        for e in events:
+            t = total.setdefault(e.name[:90], [0.0, 0])
+            t[0] += e.device_time_total if hasattr(e, "device_time_total") else e.cuda_time_total
+            t[1] += 1
+        busy = sum(t[0] for t in total.values())
+        lines = [f"ds1017_mono profile: {input_ids.shape[0]} tokens, {len(events)} kernels, {busy / 1e3:.2f} ms on the device"]
+        for name, (us, n) in sorted(total.items(), key=lambda kv: -kv[1][0])[:40]:
+            lines.append(f"  {us / 1e3:8.3f} ms {n:5d}x {name}")
+        print("\n".join(lines), file=sys.stderr, flush=True)
+        return out
+
+    def _forward(self, model: Any, input_ids: torch.Tensor, positions: torch.Tensor, last_index: torch.Tensor,
+                 captured: list[torch.Tensor] | None, weights: Sequence[Weights]) -> torch.Tensor:
         L, r = self.layers, self.runner
         cfg = L.cfg
         n = cfg.num_hidden_layers
