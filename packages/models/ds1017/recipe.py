@@ -44,6 +44,9 @@ def add_arguments(group: argparse._ArgumentGroup) -> None:
                        help="Keep this prompt suffix in decoder layers (default when set: 140; 0 disables).")
     group.add_argument("--yoco-mask", action="store_true",
                        help="Validate bounded replay with full query rows and the same visibility mask.")
+    group.add_argument("--tp", type=int, default=1, help="dsv4.tp: tensor parallel over every rank (--gpus), one "
+                       "scheduling domain; each rank holds its share of the heads and of every expert (default 1: "
+                       "data parallel ranks, experts split among them)")
     group.add_argument("--ds-backend", default="auto", help="dsv4.backend: the layers' kernels (auto, reference, "
                        "tilelang, deepinfer, aiter, flydsl)")
 
@@ -87,6 +90,9 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     # rank order): one communication group. Its ranks meet through a file of this run's, a new one each
     # time the engine is planned; tensors travel over NCCL where every rank has a card of its own.
     ranks = len(args.rank_gpus)
+    tp = getattr(args, "tp", 1)
+    if tp not in (1, ranks):
+        raise SystemExit(f"--tp {tp}: 1, or the number of ranks ({ranks})")
     comm: dict[str, Any] = {}
     if ranks > 1:
         meet = args.run.resolve() / "comm"
@@ -103,7 +109,7 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     bos = settings.is_file() and bool(json.loads(settings.read_text()).get("bos_token"))
     return {"alloc.states": msgspec.json.decode(msgspec.json.encode(decls)), "model.dtype": "bf16",
             "dsv4.backend": args.ds_backend, "state.swa.cuda_copy": args.ds_backend == "deepinfer",
-            "dsv4.slot_spare": spare,
+            "dsv4.slot_spare": spare, "dsv4.tp": tp, **({"sched.domains": 1} if tp > 1 else {}),
             "frontend.add_bos": bos, **comm,
             "dsv4.yoco_mode": ("mask" if mask else "compact") if clip else "off",
             "dsv4.yoco_keep_tokens": clip or 140, "alloc.prefix_replay_tokens": max(clip, 1),

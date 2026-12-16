@@ -53,7 +53,7 @@ def fp8(name: str, out: int, into: int) -> list[WeightDecl]:
             WeightDecl(name + ".packed", formats.packed_shape(out, into), "u8")]
 
 
-def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False) -> list[WeightDecl]:
+def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, tp: int = 1) -> list[WeightDecl]:
     """The backbone's parameters, by the checkpoint's names; the routed experts of a layer as
     ``ffn.experts.w13.weight`` ``[experts, 2 * inter, dim / 2]`` (``w1`` over ``w3``) and
     ``ffn.experts.w2.weight``, each with its ``packed`` scales.
@@ -63,16 +63,19 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False) -
     experts, and spare slots for copies with ``expert.placement@1``), and of each Engram table's rows
     (``shard`` of them, the last rank's part padded).
 
+    With ``tp`` (every rank of them, ``dsv4.tp``) each backbone layer is split instead: a rank holds its
+    heads' part of the attention and its slice of every expert (``DSConfig.tp_local``; ``TP_SPLIT``).
+
     With ``draft``, DSpark's draft layers too, by the checkpoint's names (``mtp.0.`` on): each as a
     window-only layer, every rank holding all of its experts (``models.ds1017.dspark``)."""
-    dim, hd, heads, inter, experts = (cfg.hidden_size, cfg.head_dim, cfg.num_attention_heads,
-                                      cfg.moe_intermediate_size, cfg.n_routed_experts)
-    held = (slots or experts) // ranks
+    full = cfg
+    held = (slots or cfg.n_routed_experts) // (ranks if tp == 1 else 1)
     mix = (2 + cfg.hc_mult) * cfg.hc_mult
 
     def w(name: str, *shape: int, fmt: str = "bf16") -> WeightDecl:
         return WeightDecl(name, shape, fmt)
 
+    dim = cfg.hidden_size
     out = [w("embed.weight", cfg.vocab_size, dim), w("head.weight", cfg.vocab_size, dim, fmt="f32"), w("norm.weight", dim),
            # The expert stacks' layout: 0, the checkpoint's; 1, the fused MoE kernel's; 2, aiter's
            # (``formats.*_LAYOUT``).
@@ -82,10 +85,12 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False) -
            w("dense.layout", 1, fmt="u8"),
            # The expert each slot of each layer holds, over all ranks: as loaded, the checkpoint's
            # order (``expert.placement@1``'s initial layout); EPLB writes it when it moves the rows.
-           w("experts.placed", cfg.num_hidden_layers, slots or experts, fmt="i32")]
+           w("experts.placed", cfg.num_hidden_layers, slots or cfg.n_routed_experts, fmt="i32")]
     backbone = cfg.num_hidden_layers
     for i in [*range(backbone), *(cfg.draft_layers if draft else ())]:
         p = f"layers.{i}." if i < backbone else f"mtp.{i - backbone}."
+        cfg = full.tp_local(tp) if i < backbone else full
+        hd, heads, inter, experts = cfg.head_dim, cfg.num_attention_heads, cfg.moe_intermediate_size, cfg.n_routed_experts
         if i >= backbone:
             experts = held = cfg.dspark_n_routed_experts
         out += [*fp8(p + "attn.wq_a", cfg.q_lora_rank, dim), *fp8(p + "attn.wq_b", heads * hd, cfg.q_lora_rank),
@@ -120,6 +125,7 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False) -
             out += [w(p + "engram.embed.weight", rows, eh, fmt="u8"), w(p + "engram.embed.scale", rows, eh // 32, fmt="u8"),
                     *fp8(p + "engram.wkv", dim * (cfg.hc_mult + 1), cfg.engram_hash_cols * eh),
                     w(p + "engram.q_weight", cfg.hc_mult, dim), w(p + "engram.k_weight", cfg.hc_mult, dim)]
+    cfg = full
     if draft and cfg.dspark:
         first, last = "mtp.0.", f"mtp.{cfg.num_nextn_predict_layers - 1}."
         out += [*fp8(first + "main_proj", dim, dim * len(cfg.dspark_target_layer_ids)), w(first + "main_norm.weight", dim),
@@ -127,6 +133,34 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False) -
                 w(last + "markov_head.head.weight", cfg.vocab_size, cfg.dspark_markov_rank, fmt="f32"),
                 w(last + "confidence_head.proj.weight", 1, dim + cfg.dspark_markov_rank, fmt="f32")]
     return out
+
+
+TP_SPLIT = (("attn.wq_b.weight", 0), ("attn.wq_b.scale", 0), ("attn.wo_a.weight", 0), ("attn.wo_a.scale", 0),
+            ("attn.wo_b.weight", 1), ("attn.wo_b.scale", 1), ("attn.attn_sink", 0),
+            ("ffn.shared_experts.w1.weight", 0), ("ffn.shared_experts.w1.scale", 0),
+            ("ffn.shared_experts.w3.weight", 0), ("ffn.shared_experts.w3.scale", 0),
+            ("ffn.shared_experts.w2.weight", 1), ("ffn.shared_experts.w2.scale", 1))
+"""What ``dsv4.tp`` splits of a backbone layer, by the checkpoint's names, and along which dimension: the
+query heads' rows of ``wq_b`` and their sinks, their output groups' rows of ``wo_a`` and columns of
+``wo_b``, the shared expert's intermediate rows and columns; the routed experts' likewise (``w1`` and
+``w3`` by rows, ``w2`` by columns, ``tp_part``). A part is ``1 / tp`` of the dimension, in rank order."""
+
+
+def tp_part(name: str, tensor: torch.Tensor, tp: int, rank: int) -> torch.Tensor:
+    """This rank's part of a backbone layer's checkpoint tensor ``name`` under ``tp`` (``TP_SPLIT``)."""
+    if tp == 1 or not name.startswith("layers."):
+        return tensor
+    expert = EXPERT.fullmatch(name)
+    if expert is not None:
+        along: int | None = 1 if expert[3] == "w2" else 0
+    else:
+        along = next((d for suffix, d in TP_SPLIT if name.endswith(suffix)), None)
+    if along is None:
+        return tensor
+    size = tensor.shape[along]
+    if size % tp:
+        raise ValueError(f"dsv4.tp = {tp}: {name} has {size} along the dimension it splits")
+    return tensor.narrow(along, rank * (size // tp), size // tp)
 
 
 def shard(rows: int, ranks: int) -> int:
@@ -156,7 +190,7 @@ class DeepseekV41ForCausalLM:
 
     def __init__(self, cfg: DSConfig, dtype: str, page_size: int, services: Mapping[str, Any],
                  *, symmetric_engram: bool = False, graph_idle: bool = False, draft: bool = False,
-                 spare: int = 0) -> None:
+                 spare: int = 0, tp: int = 1) -> None:
         if dtype != "bf16":
             raise ValueError(f"model.dtype = {dtype!r}: DS 1017's activations are bf16 (its kernels quantize from it)")
         self.cfg, self._dtype = cfg, dtype
@@ -173,18 +207,23 @@ class DeepseekV41ForCausalLM:
         s = services
         self.ranks, self.rank = s["comm.group@1"].size, s["comm.group@1"].rank
         """The ranks that hold the model between them, and which of them this is."""
-        if cfg.n_routed_experts % self.ranks:
+        self.tp = tp
+        """``dsv4.tp``: 1, or every rank (each holds a part of every backbone layer, ``params``)."""
+        if tp not in (1, self.ranks):
+            raise ValueError(f"dsv4.tp = {tp}: 1, or every rank of the group (comm.size = {self.ranks})")
+        ep, ep_rank = (self.ranks, self.rank) if tp == 1 else (1, 0)
+        if cfg.n_routed_experts % ep:
             raise ValueError(f"comm.size = {self.ranks} does not divide the {cfg.n_routed_experts} routed experts")
         self.placement = s["expert.placement@1"]
         slots = self.placement.slots(cfg.n_routed_experts)
-        self.held = slots // self.ranks
+        self.held = slots // ep
         """Slots for routed experts this rank has in each layer."""
         # Slot -> the expert the checkpoint's order puts there; this rank's slots of each expert.
         order = [*range(cfg.n_routed_experts), *(i % cfg.n_routed_experts for i in range(slots - cfg.n_routed_experts))]
         self.order = order
         self.slots_of: dict[int, list[int]] = {}
-        for slot in range(self.rank * self.held, (self.rank + 1) * self.held):
-            self.slots_of.setdefault(order[slot], []).append(slot - self.rank * self.held)
+        for slot in range(ep_rank * self.held, (ep_rank + 1) * self.held):
+            self.slots_of.setdefault(order[slot], []).append(slot - ep_rank * self.held)
         self.weights, self.holder = s["state.weights@1"], s["state.holder@1"]
         self.kv, self.slots = s["state.kv.paged@1"], s["state.swa.slots@1"]
         self.embedding, self.layers = s["layers.embedding@1"], s["layers.ds1017@1"]
@@ -192,7 +231,7 @@ class DeepseekV41ForCausalLM:
             raise ValueError(f"dsv4.slot_spare = {spare}: DSpark verifies {cfg.dspark_block_size + 1} tokens a row, "
                              f"which needs at least {cfg.dspark_block_size} spare entries in each slot ring")
         self._assembly = Assembly(["layers.ds1017@1"] * cfg.num_hidden_layers, states(cfg, page_size, spare),
-                                  params(cfg, self.ranks, slots, draft))
+                                  params(cfg, self.ranks, slots, draft, tp))
         self._views: list[Any] = []
         self.hidden_at: tuple[torch.Tensor, torch.Tensor] | None = None
         """The rows and positions of the tokens ``forward_hidden`` last returned states of."""
@@ -279,11 +318,13 @@ class DeepseekV41ForCausalLM:
         loaded: set[str] = set()
         stacked: dict[str, set[tuple[int, str, str]]] = {}
         halves: dict[str, torch.Tensor] = {}
-        inter = self.cfg.moe_intermediate_size
+        local = self.cfg.tp_local(self.tp).moe_intermediate_size
         for raw, tensor in weights:
             name = checkpoint_name(raw)
             if name.startswith(SKIPPED) or name.endswith("bias_vl") or (name.startswith(DRAFT) and not self.draft):
                 continue
+            tensor = tp_part(name, tensor, self.tp, self.rank)
+            inter = self.cfg.moe_intermediate_size if name.startswith(DRAFT) else local
             expert = EXPERT.fullmatch(name)
             if expert:
                 # w1 is the upper half of the ``w13`` stack, w3 the lower; a scale goes in packed.
@@ -583,7 +624,8 @@ class Unit:
         self.model = DeepseekV41ForCausalLM(cfg, config["model.dtype"], config["state.kv.page_size"],
                                             {name: ctx.use(name) for name in self.SERVICES}, symmetric_engram=symmetric,
                                             graph_idle=config["dsv4.graph_idle_experts"],
-                                            draft=config["spec.algorithm"] == "dspark", spare=config["dsv4.slot_spare"])
+                                            draft=config["spec.algorithm"] == "dspark", spare=config["dsv4.slot_spare"],
+                                            tp=config["dsv4.tp"])
         ctx.effect(lambda: self.model.close, label="model caches and layer hooks")
         ctx.register("state.weights@1", self.model.load_weights, label="load_weights")
         self.model.start()

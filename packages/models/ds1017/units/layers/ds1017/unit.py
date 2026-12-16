@@ -70,6 +70,13 @@ DEFINITIONS = ("ds.linear@1", "ds.rms_norm@1", "ds.transform@1", "ds.store_cache
                "ds.compress_decode@1", "ds.hc_step@1", "ds.hc_pre@1", "ds.hc_post@1", "ds.moe@1",
                "ds.engram_hash@1", "ds.attn_qkv@1", "ds.cache_attn_out@1", "ds.sparse_attn_out@1", "ds.engram@1")
 
+class Solo:
+    """The MoE's group under tensor parallelism: every rank holds a slice of every expert, and none
+    reaches another's (the ranks add up their partial sums after it, ``Layers.tp_reduce``)."""
+
+    size, rank, device_group = 1, 0, None
+
+
 DRAFT_DEFINITIONS = ("ds.linear_fp8@1", "ds.moe_gate@1", "ds.moe_experts@1", "ds.shared_expert@1")
 """What DSpark's draft layers call besides (``models.ds1017.dspark``, through the prefill table: eager)."""
 
@@ -261,6 +268,13 @@ class Layers:
 
     def __init__(self, catalog: Any, config: Any, cfg: DSConfig, kv: Any, slots: Any, token_map: Sequence[int] | None,
                  max_context_len: int, group: Any, placement: Any) -> None:
+        self.tp = int(config["dsv4.tp"]) if "dsv4.tp" in config else 1
+        """Ranks that split each backbone layer between them (``DSConfig.tp_local``): all of the group's."""
+        if self.tp not in (1, group.size):
+            raise ValueError(f"dsv4.tp = {self.tp}: 1, or every rank of the group (comm.size = {group.size})")
+        if self.tp > 1 and getattr(placement, "active", False):
+            raise ValueError(f"dsv4.tp = {self.tp}: every rank holds every expert, so nothing places them (eplb)")
+        cfg = cfg.tp_local(self.tp)
         self.cfg, self.kv, self.slots = cfg, kv, slots
         self.yoco_mode = str(config["dsv4.yoco_mode"])
         self.yoco_keep = int(config["dsv4.yoco_keep_tokens"])
@@ -305,7 +319,10 @@ class Layers:
         self._prev_idx_src = {idx_order[k]: idx_order[k - 1] for k in range(1, len(idx_order))}
 
         self.group = group
-        """``comm.group@1``: the ranks that hold this model's experts and Engram tables between them."""
+        """``comm.group@1``: the ranks that hold this model's experts (or, with ``tp``, its layers) and
+        Engram tables between them."""
+        self.moe_group: Any = group if self.tp == 1 else Solo()
+        """The ranks the MoE's tokens travel among (expert parallelism); with ``tp``, none."""
         self.placement = placement
         """``expert.placement@1``: the slot of each expert, when they are placed by the tokens they take."""
         self.chosen: Mapping[str, Mapping[str, str]] = {}
@@ -319,7 +336,7 @@ class Layers:
         scales ``[tokens, layers, cols, ...]``, brought in before the forward (``fetch``)."""
         self.fetched_fixed: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         """Bucket -> the buffers a graph of that bucket reads them from."""
-        if cfg.n_routed_experts % group.size:
+        if cfg.n_routed_experts % self.moe_group.size:
             raise ValueError(f"comm.size = {group.size} does not divide the {cfg.n_routed_experts} routed experts")
         self.kernels = Kernels(catalog, config, "dsv4")
         self.table = "prefill"
@@ -1329,7 +1346,7 @@ class Layers:
         cfg = self.cfg
         # A backend whose MoE or Attention reads its FP8 input staged by this step writes it there now.
         if which == "ffn":
-            stage: Any = (self.group, self.placement.slots(cfg.n_routed_experts), cfg.num_experts_per_tok,
+            stage: Any = (self.moe_group, self.placement.slots(cfg.n_routed_experts), cfg.num_experts_per_tok,
                           cfg.moe_intermediate_size)
         elif which == "attn" and stage_attn and self.attn_staged.get(self.table, False):
             stage = "attn"
@@ -1370,13 +1387,26 @@ class Layers:
     def moe(self, layer: int, x: torch.Tensor, w: Weights) -> torch.Tensor:
         """``MoE.forward``: the routed experts' weighted sum and the shared expert."""
         cfg = self.cfg
-        # Among ranks this rank's stacks hold its part of the layer's experts, where the placement says.
-        return self.k("ds.moe@1")(
-            self.group, x, w["ffn.gate.weight"], w["ffn.gate.bias"], w["ffn.gate.bf16"],
+        # Among ranks this rank's stacks hold its part of the layer's experts, where the placement says;
+        # with ``tp`` a slice of every expert, its output a partial sum.
+        return self.tp_reduce(self.k("ds.moe@1")(
+            self.moe_group, x, w["ffn.gate.weight"], w["ffn.gate.bias"], w["ffn.gate.bf16"],
             *(w[f"ffn.experts.{m}.{part}"] for m in ("w13", "w2") for part in ("weight", "packed")),
             *(w[f"ffn.shared_experts.{m}.{part}"] for m in ("w13", "w2") for part in ("weight", "scale", "packed")),
             cfg.num_experts_per_tok, cfg.routed_scaling_factor, cfg.swiglu_limit, *self.placement.maps(layer),
-            self.decode_valid if self.layout is None and x.shape[0] else None)
+            self.decode_valid if self.layout is None and x.shape[0] else None))
+
+    def tp_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        """With ``tp``, the ranks' partial sums ``x`` added up (every rank gets the same sum)."""
+        if self.tp == 1:
+            return x
+        dg = self.group.device_group
+        if dg is not None and x.is_cuda:
+            import torch.distributed as dist
+
+            dist.all_reduce(x, group=dg)
+            return x
+        return self.group.reduce(x.float()).to(x.dtype)  # over the host: gloo adds no bf16
 
     def idle(self, weights: Sequence[Weights]) -> None:
         """A step in which this rank has no rows, among ranks that share the experts and the Engram
@@ -1409,7 +1439,12 @@ class Layers:
 
     def attention(self, layer: int, x: torch.Tensor, w: Weights,
                   selected: torch.Tensor | slice | None = None) -> torch.Tensor:
-        """``Attention.forward`` on a layer's normed input ``[tokens, dim]``."""
+        """``Attention.forward`` on a layer's normed input ``[tokens, dim]`` (of the tokens ``selected``);
+        with ``tp`` over this rank's heads, the ranks' outputs added up."""
+        return self.tp_reduce(self._attention(layer, x, w, selected))
+
+    def _attention(self, layer: int, x: torch.Tensor, w: Weights,
+                   selected: torch.Tensor | slice | None = None) -> torch.Tensor:
         cfg, step = self.cfg, self.step
         heads, dim, rd, eps = cfg.num_attention_heads, cfg.head_dim, cfg.qk_rope_head_dim, cfg.rms_norm_eps
         pos32 = step["pos32"]

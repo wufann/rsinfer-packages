@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from safetensors.torch import save_file
 
-from core.common.ids import Identity, UnitId
+from core.common.ids import Identity, ProcId, UnitId
 from core.common.manifest import load_manifest
 from core.common.result import Failed
 from core.context.config import config_entries
@@ -150,14 +150,16 @@ class Worker:
                                 "batch.max_context_len": 64}
     """What a worker of another model family sets otherwise (tests/units/support/ds1017.py)."""
 
-    def __init__(self, hf_config: dict[str, Any], platform: Any = None, **config: Any) -> None:
+    def __init__(self, hf_config: dict[str, Any], platform: Any = None, rank: int = 0, **config: Any) -> None:
+        """``rank``: the worker process's index (its rank in ``comm.group@1``)."""
         overrides: dict[str, Any] = {"model.hf_config": hf_config, **self.DEFAULTS, **config}
+        proc = ProcId(PROC.host, PROC.role, rank)
         self.specs = [spec(u) for u in self.UNITS]
         # A key a unit reads may be declared by a unit this worker does not load (the model's keys).
         manifests = [load_manifest(path).unwrap() for path in sorted(ENGINE.rglob("unit.toml"))]
         entries = config_entries([s.manifest for s in self.specs], manifests, overrides)
-        self.runtime = UnitRuntime(PROC, platform=platform or TorchEagerPlatform())
-        loaded = self.runtime.load_process_plan(ProcessPlan(PROC, Identity("w"), self.specs, config=entries))
+        self.runtime = UnitRuntime(proc, platform=platform or TorchEagerPlatform())
+        loaded = self.runtime.load_process_plan(ProcessPlan(proc, Identity("w"), self.specs, config=entries))
         if isinstance(loaded, Failed):
             self.runtime.unload_all().unwrap()
         loaded.unwrap()

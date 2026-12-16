@@ -168,6 +168,22 @@ class DSConfig(msgspec.Struct, frozen=True):
             raise ValueError(f"layer {layer} has no indexer between its KV source and itself")
         return sources[-1]
 
+    def tp_local(self, tp: int) -> DSConfig:
+        """One rank's part of each backbone layer under ``tp``-way tensor parallelism (``dsv4.tp``): its
+        query heads with their output groups (``wq_b``'s rows, ``wo_a``'s groups, ``wo_b``'s columns,
+        the sinks), and its share of every expert's intermediate dimensions, the shared one's too. The
+        rest (the latent KV, the compressor, the indexer, the gate, Hyper-Connections) every rank holds
+        whole; the attention's and the MoE's outputs are partial sums the ranks add up."""
+        if tp == 1:
+            return self
+        for name, n, unit in (("num_attention_heads", self.num_attention_heads, 1), ("o_groups", self.o_groups, 1),
+                              ("moe_intermediate_size", self.moe_intermediate_size, BLOCK)):
+            if n % (tp * unit):
+                raise ValueError(f"dsv4.tp = {tp}: {name} = {n} does not split into {tp} parts"
+                                 + (f" of a multiple of {unit}" if unit > 1 else ""))
+        return msgspec.structs.replace(self, num_attention_heads=self.num_attention_heads // tp,
+                                       o_groups=self.o_groups // tp, moe_intermediate_size=self.moe_intermediate_size // tp)
+
     @property
     def engram_hash_cols(self) -> int:
         """Hash ids per token and Engram layer: one per n-gram size above 1 and head."""
