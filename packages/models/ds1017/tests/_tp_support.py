@@ -36,9 +36,10 @@ def record(calls: list[tuple[Any, Any]], inject: list[Any] | None) -> None:
 
 
 def run_rank(rank: int, size: int, rendezvous: str, cfg: dict[str, Any], weights: str, prompts: dict[int, list[int]],
-             steps: int, chunk: int | None, inject: list[Any] | None, out: Any) -> None:
-    """Generate ``steps`` tokens for each prompt with ``dsv4.tp = size``; put (rank, tokens, logits, the
-    sublayers' inputs and outputs) on ``out``, or (rank, None, the error)."""
+             steps: int, chunk: int | None, inject: list[Any] | None, out: Any, extra: dict[str, Any] | None = None
+             ) -> None:
+    """Generate ``steps`` tokens for each prompt with ``dsv4.tp = size`` (and the config ``extra``); put (rank,
+    tokens, logits, the sublayers' inputs and outputs) on ``out``, or (rank, None, the error)."""
     try:
         import torch
 
@@ -48,7 +49,7 @@ def run_rank(rank: int, size: int, rendezvous: str, cfg: dict[str, Any], weights
         calls: list[tuple[Any, Any]] = []
         record(calls, inject)
         comm = {"comm.size": size, "comm.rendezvous": rendezvous, "comm.device_backend": "gloo"} if size > 1 else {}
-        w = DSWorker(cfg, **{"weights.path": weights, "dsv4.tp": size, **comm}, rank=rank)
+        w = DSWorker(cfg, **{"weights.path": weights, "dsv4.tp": size, **comm, **(extra or {})}, rank=rank)
         try:
             d = driver(w)
             for row, prompt in prompts.items():

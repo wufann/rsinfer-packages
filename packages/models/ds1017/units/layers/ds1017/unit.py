@@ -57,6 +57,7 @@ from core.contracts.state import StateDecl
 from kernels import ds1017_formats as formats
 from kernels import ds1017_yoco as yoco
 from layers.solutions import Kernels
+from models import ds1017_host
 from models.ds1017_config import SLOT_KIND, DSConfig, compressed_token_map, engram_layout
 
 PREFILL_ONLY = frozenset({"ds.transform@1", "ds.load_values@1", "ds.load_keys@1", "ds.index_topk@1", "ds.compress@1",
@@ -321,6 +322,12 @@ class Layers:
         self.group = group
         """``comm.group@1``: the ranks that hold this model's experts (or, with ``tp``, its layers) and
         Engram tables between them."""
+        self.engram_host = (config["dsv4.engram_placement"] if "dsv4.engram_placement" in config else "gpu") == "host"
+        """The Engram tables on the host, whole (``ds1017_host``): each rank reads its tokens' rows itself."""
+        self.host_addresses: dict[int, int] = {}
+        """The host tables' device addresses (``ds1017_host.rows``)."""
+        self.engram_local = group.size == 1 or self.engram_host
+        """No rank brings in another's Engram rows (``fetch``, ``ds.engram_fetch@1``)."""
         self.moe_group: Any = group if self.tp == 1 else Solo()
         """The ranks the MoE's tokens travel among (expert parallelism); with ``tp``, none."""
         self.placement = placement
@@ -440,7 +447,7 @@ class Layers:
                 for t, m in self.chosen.items()
             }
             self.engram_staged = {
-                t: (self.group.size > 1 and bool(self.cfg.engram_layer_ids)
+                t: (not self.engram_local and bool(self.cfg.engram_layer_ids)
                     and m.get("ds.engram_fetch@1", "").split(" ")[0] == "deepinfer.ds.engram_fetch@1"
                     and m.get("ds.engram@1", "").split(" ")[0] == "deepinfer.ds.engram@1")
                 for t, m in self.chosen.items()
@@ -657,7 +664,7 @@ class Layers:
         """What a step calls: ``DEFINITIONS``, and among ranks that share the Engram tables the
         kernel that brings their rows in (the MoE's kernel reaches the other ranks' experts itself)."""
         draft = DRAFT_DEFINITIONS if self.cfg.dspark else ()
-        if self.group.size == 1 or not self.cfg.engram_layer_ids:
+        if self.engram_local or not self.cfg.engram_layer_ids:
             return (*DEFINITIONS, *draft)
         return (*DEFINITIONS, *draft, "ds.engram_fetch@1")
 
@@ -1167,7 +1174,7 @@ class Layers:
                     self.constant("engram.primes32", device),
                     self.constant("engram.offsets32", device),
                 )
-                if self.group.size == 1:
+                if self.engram_local:
                     self.step["hashes"] = hashes
                 elif self.engram_staged.get(self.table, False):
                     self.k("ds.engram_fetch@1")(self.group, hashes, *self.tables(), True)
@@ -1217,7 +1224,7 @@ class Layers:
             self.step["keep_idx"] = keep_idx
             self.step["keep_ring_slot32"] = run_keep_ring32.contiguous()
         if self.cfg.engram_layer_ids:
-            if self.group.size == 1:
+            if self.engram_local:
                 self.step["hashes"] = self._hashes(input_ids, positions, self.step["slot"])
             elif self.engram_staged.get(self.table, False):
                 hashes = self._hashes(input_ids, positions, self.step["slot"])
@@ -1227,7 +1234,7 @@ class Layers:
         """After ``prepare`` and before the forward, outside any graph, with the step's inputs (a
         bucket's padded ones): among ranks that share the Engram tables, the rows this step's tokens
         hash to, from the ranks that hold them, when the backend's fetch is not staged in the forward."""
-        if self.group.size == 1 or not self.cfg.engram_layer_ids or self.engram_staged.get(self.table, False):
+        if self.engram_local or not self.cfg.engram_layer_ids or self.engram_staged.get(self.table, False):
             return
         rows = self.layout.rows if self.layout is not None else self.decode_rows
         assert rows is not None
@@ -1368,8 +1375,12 @@ class Layers:
         cfg = self.cfg
         index = cfg.engram_layer_ids.index(layer)
         held = scales = ids = None
-        if self.group.size == 1:
+        if self.engram_local:
             ids = self.step["hashes"][:, index]
+            if self.engram_host and ids.is_cuda:  # read where the table is, on the host
+                weights, table_scales = self.tables()
+                held, scales = ds1017_host.rows(weights[index], table_scales[index], ids, self.host_addresses)
+                ids = None
         elif not self.engram_staged.get(self.table, False):
             # A forward recorded into a bucket's graph reads the bucket's fixed rows, which ``fetch``
             # fills before every replay (core.plan fetches before the eager warm-up, not the capture).
@@ -1415,12 +1426,13 @@ class Layers:
         if self.group.size == 1:
             return
         self.idle_fetch(weights)
-        self.idle_experts(weights)
+        if self.moe_group.size > 1:
+            self.idle_experts(weights)
 
     def idle_fetch(self, weights: Sequence[Weights]) -> None:
         self._sync_flags()
         self.table = "decode"
-        if self.cfg.engram_layer_ids:
+        if self.cfg.engram_layer_ids and not self.engram_local:
             device = weights[0]["ffn.gate.weight"].device
             ids = torch.empty(0, len(self.cfg.engram_layer_ids), self.cfg.engram_hash_cols,
                               dtype=torch.int64, device=device)

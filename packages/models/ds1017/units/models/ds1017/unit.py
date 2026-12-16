@@ -32,6 +32,7 @@ import torch
 
 from core.contracts.model import Assembly, WeightDecl
 from kernels import ds1017_formats as formats
+from models import ds1017_host
 from models.ds1017.dspark import DSparkDrafter
 from models.ds1017_config import KV_KIND, SLOT_KIND, DSConfig, states
 
@@ -53,7 +54,8 @@ def fp8(name: str, out: int, into: int) -> list[WeightDecl]:
             WeightDecl(name + ".packed", formats.packed_shape(out, into), "u8")]
 
 
-def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, tp: int = 1) -> list[WeightDecl]:
+def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, tp: int = 1,
+           host_engram: bool = False) -> list[WeightDecl]:
     """The backbone's parameters, by the checkpoint's names; the routed experts of a layer as
     ``ffn.experts.w13.weight`` ``[experts, 2 * inter, dim / 2]`` (``w1`` over ``w3``) and
     ``ffn.experts.w2.weight``, each with its ``packed`` scales.
@@ -62,6 +64,9 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, t
     is split in order: of each layer's slots for routed experts (``slots / ranks``; ``slots`` is the
     experts, and spare slots for copies with ``expert.placement@1``), and of each Engram table's rows
     (``shard`` of them, the last rank's part padded).
+
+    With ``host_engram`` (``dsv4.engram_placement = "host"``) each Engram table whole: one copy on the host
+    for all the ranks (``ds1017_host``).
 
     With ``tp`` (every rank of them, ``dsv4.tp``) each backbone layer is split instead: a rank holds its
     heads' part of the attention and its slice of every expert (``DSConfig.tp_local``; ``TP_SPLIT``).
@@ -121,7 +126,7 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, t
             out += [w(p + f"hc_{which}_fn", mix, cfg.hc_mult * dim, fmt="f32"), w(p + f"hc_{which}_base", mix, fmt="f32"),
                     w(p + f"hc_{which}_scale", 3, fmt="f32")]
         if i in cfg.engram_layer_ids:
-            rows, eh = shard(cfg.engram_num_embeddings[cfg.engram_layer_ids.index(i)], ranks), cfg.engram_head_dim
+            rows, eh = shard(cfg.engram_num_embeddings[cfg.engram_layer_ids.index(i)], 1 if host_engram else ranks), cfg.engram_head_dim
             out += [w(p + "engram.embed.weight", rows, eh, fmt="u8"), w(p + "engram.embed.scale", rows, eh // 32, fmt="u8"),
                     *fp8(p + "engram.wkv", dim * (cfg.hc_mult + 1), cfg.engram_hash_cols * eh),
                     w(p + "engram.q_weight", cfg.hc_mult, dim), w(p + "engram.k_weight", cfg.hc_mult, dim)]
@@ -190,11 +195,13 @@ class DeepseekV41ForCausalLM:
 
     def __init__(self, cfg: DSConfig, dtype: str, page_size: int, services: Mapping[str, Any],
                  *, symmetric_engram: bool = False, graph_idle: bool = False, draft: bool = False,
-                 spare: int = 0, tp: int = 1) -> None:
+                 spare: int = 0, tp: int = 1, host_engram: bool = False) -> None:
         if dtype != "bf16":
             raise ValueError(f"model.dtype = {dtype!r}: DS 1017's activations are bf16 (its kernels quantize from it)")
         self.cfg, self._dtype = cfg, dtype
         self.symmetric_engram = symmetric_engram
+        self.host_engram = host_engram
+        """``dsv4.engram_placement = "host"``: the Engram tables whole on the host, shared by the ranks."""
         if draft and not cfg.dspark:
             raise ValueError("spec.algorithm = dspark: the checkpoint's config has no DSpark draft layers")
         self.draft = draft
@@ -231,7 +238,8 @@ class DeepseekV41ForCausalLM:
             raise ValueError(f"dsv4.slot_spare = {spare}: DSpark verifies {cfg.dspark_block_size + 1} tokens a row, "
                              f"which needs at least {cfg.dspark_block_size} spare entries in each slot ring")
         self._assembly = Assembly(["layers.ds1017@1"] * cfg.num_hidden_layers, states(cfg, page_size, spare),
-                                  params(cfg, self.ranks, slots, draft, tp))
+                                  params(cfg, self.ranks, slots, draft, tp, host_engram))
+        self.group = s["comm.group@1"]
         self._views: list[Any] = []
         self.hidden_at: tuple[torch.Tensor, torch.Tensor] | None = None
         """The rows and positions of the tokens ``forward_hidden`` last returned states of."""
@@ -260,6 +268,8 @@ class DeepseekV41ForCausalLM:
     def _allocate_engram(self, decl: WeightDecl) -> torch.Tensor | None:
         if ENGRAM.fullmatch(decl.name) is None:
             return None
+        if self.host_engram:
+            return ds1017_host.allocate(decl.name, decl.shape, self.group)
         # Checkpoint loading and refit write the same tensors the peers will map.
         try:
             import torch.distributed._symmetric_memory as symm_mem
@@ -272,8 +282,12 @@ class DeepseekV41ForCausalLM:
 
     def start(self) -> None:
         a = self._assembly
-        weights_bytes = sum(math.prod(d.shape) * _DECL_BYTES[d.format] for d in a.weights)
-        held_bytes = sum(t.numel() * t.element_size() for t in self.weights.bind("").buffers().values())
+        # What the card holds: the Engram tables on the host do not count.
+        on_host = (lambda name: self.host_engram and ENGRAM.fullmatch(name) is not None)
+        weights_bytes = sum(math.prod(d.shape) * _DECL_BYTES[d.format] for d in a.weights if not on_host(d.name))
+        held_bytes = sum(t.numel() * t.element_size() for name, t in self.weights.bind("").buffers().items()
+                         if not on_host(name))
+        allocate = self._allocate_engram if self.symmetric_engram or self.host_engram else None
         kv_decls = [s for s in a.states if s.kind == KV_KIND]
         slot_decls = [s for s in a.states if s.kind == SLOT_KIND]
         if weights_bytes > held_bytes > 0:
@@ -282,13 +296,17 @@ class DeepseekV41ForCausalLM:
             self.holder.size(a.states, weights_bytes)
             self.kv.declare(kv_decls)
             self.slots.declare(slot_decls)
-            self.weights.declare(a.weights, allocate=self._allocate_engram if self.symmetric_engram else None)
+            self.weights.declare(a.weights, allocate=allocate)
         else:
-            self.weights.declare(a.weights, allocate=self._allocate_engram if self.symmetric_engram else None)
+            self.weights.declare(a.weights, allocate=allocate)
             self.holder.size(a.states, weights_bytes)
             self.kv.declare(kv_decls)
             self.slots.declare(slot_decls)
         self.weights.load()
+        if self.host_engram and self.ranks > 1:  # every rank wrote its part of the shared tables
+            import torch.distributed as dist
+
+            dist.barrier()
         self._views = [self.weights.bind(f"layers.{i}.") for i in range(self.cfg.num_hidden_layers)]
         self._views.append(self.weights.bind(""))
         if self.draft:  # after the backbone's and the model's own: weights[num_hidden_layers] stays the top
@@ -383,8 +401,11 @@ class DeepseekV41ForCausalLM:
                 if tensor.shape[0] != rows[1] - rows[0]:
                     tensor = tensor[rows[0]:rows[1]]
                 data = as_bytes(tensor)
-                param[:data.shape[0]].copy_(data)
-                param[data.shape[0]:].zero_()
+                if self.host_engram:  # the table shared by the ranks: its rows where they are
+                    param[rows[0]:rows[1]].copy_(data)
+                else:
+                    param[:data.shape[0]].copy_(data)
+                    param[data.shape[0]:].zero_()
                 loaded.add(name)
                 continue
             if tuple(param.shape) != tuple(tensor.shape):
@@ -619,13 +640,14 @@ class Unit:
                              "(rsinfer checkpoint writes random weights in the checkpoint's formats)")
         cfg = DSConfig.from_hf(hf_config(config["model.path"], dict(config["model.hf_config"])))
         cfg.check()
+        host = config["dsv4.engram_placement"] == "host"
         symmetric = (ctx.use("comm.group@1").device_group is not None and config["dsv4.backend"] in ("auto", "deepinfer")
-                     and config["deepinfer.nvlink_engram"])
+                     and config["deepinfer.nvlink_engram"] and not host)
         self.model = DeepseekV41ForCausalLM(cfg, config["model.dtype"], config["state.kv.page_size"],
                                             {name: ctx.use(name) for name in self.SERVICES}, symmetric_engram=symmetric,
                                             graph_idle=config["dsv4.graph_idle_experts"],
                                             draft=config["spec.algorithm"] == "dspark", spare=config["dsv4.slot_spare"],
-                                            tp=config["dsv4.tp"])
+                                            tp=config["dsv4.tp"], host_engram=host)
         ctx.effect(lambda: self.model.close, label="model caches and layer hooks")
         ctx.register("state.weights@1", self.model.load_weights, label="load_weights")
         self.model.start()

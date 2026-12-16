@@ -34,13 +34,13 @@ def model(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Any], Pat
 
 
 def ranks(model: tuple[dict[str, Any], Path], size: int, prompts: dict[int, list[int]], chunk: int | None, tmp: Path,
-          inject: list[Any] | None = None) -> list[tuple[Any, Any, Any]]:
+          inject: list[Any] | None = None, **extra: Any) -> list[tuple[Any, Any, Any]]:
     """Each rank's tokens, logits and sublayer calls (``_tp_support.run_rank``), in rank order."""
     ctx = mp.get_context("spawn")
     out = ctx.Queue()
-    meet = f"file://{tmp / f'meet{size}'}"
+    meet = f"file://{tmp / f'meet{size}-{len(extra)}'}"
     procs = [ctx.Process(target=run_rank, args=(r, size, meet, model[0], str(model[1]), prompts, STEPS, chunk,
-                                                inject, out)) for r in range(size)]
+                                                inject, out, extra)) for r in range(size)]
     for p in procs:
         p.start()
     got: dict[int, Any] = {}
@@ -77,6 +77,25 @@ def test_tensor_parallel_sublayers_compute_what_one_rank_does(model: tuple[dict[
         assert np.array_equal(x, xa)
         np.testing.assert_allclose(y, ya, atol=4 * 2.0 ** (np.floor(np.log2(np.abs(ya).max() + 1e-30)) - 7),
                                    rtol=0, err_msg=f"sublayer call {i} ({'attention' if i % 2 == 0 else 'MoE'})")
+
+
+def test_engram_tables_on_the_host_give_what_split_ones_do(model: tuple[dict[str, Any], Path], tmp_path: Path) -> None:
+    """``dsv4.engram_placement = host``: one table on the host for both ranks, each having loaded half of
+    its rows, read where it is; the same rows as the ranks exchange of tables split over them."""
+    prompts = {0: PROMPTS[0], 1: PROMPTS[2]}
+    split = ranks(model, TP, prompts, 5, tmp_path)
+    host = ranks(model, TP, prompts, 5, tmp_path, **{"dsv4.engram_placement": "host"})
+    for (ids, logits, _), (ids_h, logits_h, _) in zip(split, host, strict=True):
+        assert ids == ids_h
+        for row in prompts:
+            for a, b in zip(logits[row], logits_h[row], strict=True):
+                assert np.array_equal(a, b)
+    ((alone, alone_logits, _),) = ranks(model, 1, prompts, 5, tmp_path, **{"dsv4.engram_placement": "host"})
+    ((plain, plain_logits, _),) = ranks(model, 1, prompts, 5, tmp_path)
+    assert alone == plain
+    for row in prompts:
+        for a, b in zip(alone_logits[row], plain_logits[row], strict=True):
+            assert np.array_equal(a, b)
 
 
 def test_a_rank_holds_its_part_of_each_backbone_layer(model: tuple[dict[str, Any], Path]) -> None:
