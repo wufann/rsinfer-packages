@@ -579,6 +579,8 @@ class DeepseekV41ForCausalLM:
         cfg, layers = self.cfg, self.layers
         targets = cfg.dspark_target_layer_ids if captured is not None else ()
         weights = self._layer_weights()
+        if layers.mono_step(input_ids.shape[0]):
+            return layers.mono_forward(self, input_ids, positions, last_index, captured, weights)
         top = weights[cfg.num_hidden_layers]
         layers.begin(input_ids, positions)
         h = self.embedding.embed(input_ids, top["embed.weight"]).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous()

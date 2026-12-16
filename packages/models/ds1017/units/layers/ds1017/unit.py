@@ -57,7 +57,7 @@ from core.contracts.state import StateDecl
 from kernels import ds1017_formats as formats
 from kernels import ds1017_yoco as yoco
 from layers.solutions import Kernels
-from models import ds1017_host
+from models import ds1017_host, ds1017_mono
 from models.ds1017_config import SLOT_KIND, DSConfig, compressed_token_map, engram_layout
 
 PREFILL_ONLY = frozenset({"ds.transform@1", "ds.load_values@1", "ds.load_keys@1", "ds.index_topk@1", "ds.compress@1",
@@ -335,6 +335,11 @@ class Layers:
         self.engram_local = group.size == 1 or self.engram_host
         """No rank brings in another's Engram rows (``fetch``, ``ds.engram_fetch@1``)."""
         self.moe_group: Any = group if self.tp == 1 else Solo()
+        self.mono_wanted = bool(config["dsv4.mono"]) if "dsv4.mono" in config else False
+        """Decode steps on the AMD monokernel (``ds1017_mono``)."""
+        if self.mono_wanted and (self.tp not in (2, 4) or not v4):
+            raise ValueError(f"dsv4.mono needs dsv4.tp 2 or 4 (not {self.tp}) and dsv4.kv_layout = v4")
+        self.mono: Any = None
         """The ranks the MoE's tokens travel among (expert parallelism); with ``tp``, none."""
         self.placement = placement
         """``expert.placement@1``: the slot of each expert, when they are placed by the tokens they take."""
@@ -671,13 +676,32 @@ class Layers:
     def definitions(self) -> tuple[str, ...]:
         """What a step calls: ``DEFINITIONS``, and among ranks that share the Engram tables the
         kernel that brings their rows in (the MoE's kernel reaches the other ranks' experts itself)."""
-        draft = DRAFT_DEFINITIONS if self.cfg.dspark else ()
+        draft = DRAFT_DEFINITIONS if self.cfg.dspark or self.mono_wanted else ()
         if self.engram_local or not self.cfg.engram_layer_ids:
             return (*DEFINITIONS, *draft)
         return (*DEFINITIONS, *draft, "ds.engram_fetch@1")
 
     def k(self, definition: str) -> KernelFn:
         return self.kernels(self.table, definition)
+
+    def mono_step(self, tokens: int) -> bool:
+        """Whether the step being run goes to the monokernel (``ds1017_mono``): a decode step of 1 to 48
+        tokens. With V4 records a wider decode step has no attention here: refused."""
+        if not self.mono_wanted or self.layout is not None:
+            return False
+        if ds1017_mono.Mono.supports(tokens):
+            return True
+        raise RuntimeError(f"a decode step of {tokens} tokens: the monokernel takes 48 at most, and the layers' own "
+                           "decode attention does not read V4 records (lower batch.max_rows)")
+
+    def mono_forward(self, model: Any, input_ids: torch.Tensor, positions: torch.Tensor, last_index: torch.Tensor,
+                     captured: list[torch.Tensor] | None, weights: Sequence[Weights]) -> torch.Tensor:
+        if self.mono is None:  # every rank at its first decode step (the peer memory's exchange)
+            if self.dense_layout() != formats.CHECKPOINT_DENSE or self.experts_layout() != formats.AITER_LAYOUT:
+                raise ValueError("dsv4.mono reads the dense FP8 weights row-major and the experts in aiter's layout: "
+                                 "dsv4.backend = aiter")
+            self.mono = ds1017_mono.Mono(self, self.tp, self.group.rank, input_ids.device)
+        return self.mono.forward(model, input_ids, positions, last_index, captured, weights)
 
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
         self._sync_flags()
