@@ -119,8 +119,10 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, t
                 w(p + "ffn.gate.bf16", experts, dim)]
         einter = full.expert_inter(tp) if i < backbone else inter
         for m, (n, k) in (("w13", (2 * einter, dim)), ("w2", (dim, einter))):
+            # aiter's shuffle_scale takes the scales of a row in eights: w2's of a rank's part padded
+            ks = -(-k // 256) * 256 if tp > 1 and i < backbone else k
             out += [w(p + f"ffn.experts.{m}.weight", held, n, k // 2, fmt="u8"),
-                    w(p + f"ffn.experts.{m}.packed", held, *formats.packed_shape(n, k), fmt="u8")]
+                    w(p + f"ffn.experts.{m}.packed", held, *formats.packed_shape(n, ks), fmt="u8")]
         # The shared expert's w1 over its w3, as DeepInfer's shared_gate_up_proj (one GEMM).
         out += [*fp8(p + "ffn.shared_experts.w13", 2 * inter, dim), *fp8(p + "ffn.shared_experts.w2", dim, inter)]
         for which in ("attn", "ffn"):
@@ -339,7 +341,7 @@ class DeepseekV41ForCausalLM:
         halves: dict[str, torch.Tensor] = {}
         local = self.cfg.tp_local(self.tp).moe_intermediate_size
         padded = self.cfg.expert_inter(self.tp)
-        if padded != local:  # the expert stacks' padding rows: zero weights, scales of 1 (no NaN of e8m0)
+        if self.tp > 1:  # the expert stacks' padding: zero weights, scales of 1 (no NaN of e8m0)
             for name, t in params_dict.items():
                 if name.startswith("layers.") and ".ffn.experts." in name:
                     t.fill_(127 if name.endswith("packed") else 0)

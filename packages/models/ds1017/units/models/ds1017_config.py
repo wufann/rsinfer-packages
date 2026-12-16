@@ -186,10 +186,11 @@ class DSConfig(msgspec.Struct, frozen=True):
 
     def expert_inter(self, tp: int) -> int:
         """A routed expert's intermediate rows a rank holds under ``tp`` (``tp_local``'s, the config's alone):
-        a multiple of 256, padded with zero rows (and zero ``w2`` columns), which add nothing. aiter's MXFP4
-        MoE kernels read its packed scales in pieces of 256 values (DS4.1's 2304 / 2 = 1152 -> 1280)."""
+        a multiple of 128, padded with zero rows (and zero ``w2`` columns), which add nothing; as the AMD
+        monokernel's loader pads them (sgl-amd-mono ``deepseek_v41/gfx950/stages/dims.py``, ``MOE_PAD``).
+        ``w2``'s packed scales hold ``expert_inter / 32`` padded to 8 a row (aiter's ``shuffle_scale``)."""
         inter = self.tp_local(tp).moe_intermediate_size
-        return inter if tp == 1 else -(-inter // 256) * 256
+        return inter if tp == 1 else -(-inter // 128) * 128
 
     @property
     def engram_hash_cols(self) -> int:

@@ -104,7 +104,8 @@ def dequant_fp4(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 
 def packed_shape(n: int, k: int) -> tuple[int, int, int]:
-    """The shape of ``pack_scales``' result for a weight ``[n, k]``."""
+    """The shape of ``pack_scales``' result for a weight ``[n, k]`` (a ``k`` padded further holds more
+    scales of 1 a row: ``expert_scales``)."""
     return -(-k // (4 * BLOCK)), -(-n // 4) * 4, 4
 
 
@@ -196,10 +197,13 @@ def _byte_permutation(shuffle: Callable[[torch.Tensor], torch.Tensor], shape: tu
 
 
 @functools.cache
-def _aiter_permutations(rows13: int, k13: int, rows2: int, k2: int, device: torch.device
+def _aiter_permutations(rows13: int, k13: int, rows2: int, k2: int, device: torch.device, s2: int = 0
                         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """The byte permutations of one expert into aiter's layout: its ``w13`` ``[rows13, k13 / 2]`` and
-    ``w2`` ``[rows2, k2 / 2]`` FP4 bytes, and its packed scales of both (``pack_scales``)."""
+    ``w2`` ``[rows2, k2 / 2]`` FP4 bytes, and its packed scales of both (``pack_scales``); ``s2``, the
+    scales ``w2``'s packed ones hold a row (``k2 / 32`` padded to 8, as ``shuffle_scale`` pads them,
+    where ``k2`` is not a multiple of 256: a rank's part of an expert under tensor parallelism)."""
+    s2 = s2 or k2 // BLOCK
     from aiter.ops.shuffle import shuffle_scale, shuffle_weight  # pyright: ignore[reportMissingImports]
 
     fp4 = torch.float4_e2m1fn_x2
@@ -214,7 +218,7 @@ def _aiter_permutations(rows13: int, k13: int, rows2: int, k2: int, device: torc
     return (_byte_permutation(weight(True), (rows13, k13 // 2), device),
             _byte_permutation(scales(rows13, k13 // BLOCK, True), packed_shape(rows13, k13), device),
             _byte_permutation(weight(False), (rows2, k2 // 2), device),
-            _byte_permutation(scales(rows2, k2 // BLOCK, False), packed_shape(rows2, k2), device))
+            _byte_permutation(scales(rows2, s2, False), packed_shape(rows2, s2 * BLOCK), device))
 
 
 def aiter_expert_layout(w13: torch.Tensor, p13: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor, aiter: bool) -> None:
@@ -226,7 +230,7 @@ def aiter_expert_layout(w13: torch.Tensor, p13: torch.Tensor, w2: torch.Tensor, 
     expert is not touched."""
     experts, rows13, half13 = w13.shape
     rows2, half2 = w2.shape[1:]
-    perms = _aiter_permutations(rows13, half13 * 2, rows2, half2 * 2, w13.device)
+    perms = _aiter_permutations(rows13, half13 * 2, rows2, half2 * 2, w13.device, p2.shape[1] * 4)
     for t, perm in zip((w13, p13, w2, p2), perms, strict=True):
         p = perm if aiter else perm.argsort()
         flat = t.view(experts, -1)
