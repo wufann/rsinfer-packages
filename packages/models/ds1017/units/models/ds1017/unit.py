@@ -117,7 +117,8 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, t
                 w(p + "ffn.gate.weight", experts, dim, fmt="f32"), w(p + "ffn.gate.bias", experts, fmt="f32"),
                 # The gate's weight as the checkpoint stores it: a fused gate kernel's product is bf16.
                 w(p + "ffn.gate.bf16", experts, dim)]
-        for m, (n, k) in (("w13", (2 * inter, dim)), ("w2", (dim, inter))):
+        einter = full.expert_inter(tp) if i < backbone else inter
+        for m, (n, k) in (("w13", (2 * einter, dim)), ("w2", (dim, einter))):
             out += [w(p + f"ffn.experts.{m}.weight", held, n, k // 2, fmt="u8"),
                     w(p + f"ffn.experts.{m}.packed", held, *formats.packed_shape(n, k), fmt="u8")]
         # The shared expert's w1 over its w3, as DeepInfer's shared_gate_up_proj (one GEMM).
@@ -337,12 +338,18 @@ class DeepseekV41ForCausalLM:
         stacked: dict[str, set[tuple[int, str, str]]] = {}
         halves: dict[str, torch.Tensor] = {}
         local = self.cfg.tp_local(self.tp).moe_intermediate_size
+        padded = self.cfg.expert_inter(self.tp)
+        if padded != local:  # the expert stacks' padding rows: zero weights, scales of 1 (no NaN of e8m0)
+            for name, t in params_dict.items():
+                if name.startswith("layers.") and ".ffn.experts." in name:
+                    t.fill_(127 if name.endswith("packed") else 0)
         for raw, tensor in weights:
             name = checkpoint_name(raw)
             if name.startswith(SKIPPED) or name.endswith("bias_vl") or (name.startswith(DRAFT) and not self.draft):
                 continue
             tensor = tp_part(name, tensor, self.tp, self.rank)
             inter = self.cfg.moe_intermediate_size if name.startswith(DRAFT) else local
+            einter = self.cfg.moe_intermediate_size if name.startswith(DRAFT) else padded
             expert = EXPERT.fullmatch(name)
             if expert:
                 # w1 is the upper half of the ``w13`` stack, w3 the lower; a scale goes in packed.
@@ -350,15 +357,16 @@ class DeepseekV41ForCausalLM:
                 stack = f"{expert[1]}.{'w2' if matrix == 'w2' else 'w13'}"
                 target = f"{stack}.{'weight' if part == 'weight' else 'packed'}"
                 if target in params_dict:
-                    rows = slice(inter, 2 * inter) if matrix == "w3" else slice(0, tensor.shape[0])
+                    rows = slice(einter, einter + inter) if matrix == "w3" else slice(0, tensor.shape[0])
                     data = as_bytes(tensor)
                     # every slot of this rank that starts with it; a draft layer's stacks hold every expert
                     held = (int(expert[2]),) if name.startswith(DRAFT) else self.slots_of.get(int(expert[2]), ())
                     for index in held:
                         if part == "weight":
-                            params_dict[target][index, rows].copy_(data)
+                            params_dict[target][index, rows, :data.shape[1]].copy_(data)
                         else:
-                            params_dict[target][index, :, rows].copy_(formats.pack_scales(data)[:, :data.shape[0]])
+                            packed = formats.pack_scales(data)[:, :data.shape[0]]
+                            params_dict[target][index, :packed.shape[0], rows].copy_(packed)
                         stacked.setdefault(stack, set()).add((index, matrix, part))
                 continue
             shared = SHARED.fullmatch(name)

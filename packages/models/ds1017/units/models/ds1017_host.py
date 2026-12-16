@@ -55,7 +55,7 @@ class HostTable:
         if torch.cuda.is_available():
             cudart = torch.cuda.cudart()
             assert cudart is not None
-            err = int(cudart.cudaHostRegister(self.tensor.data_ptr(), nbytes, 0))
+            err = int(cudart.cudaHostRegister(self.tensor.data_ptr(), nbytes, 2))  # mapped: a device address
             if err:
                 raise RuntimeError(f"Engram host table {name}: cudaHostRegister of {nbytes} bytes failed ({err})")
             self.device_ptr = _device_ptr(self.tensor.data_ptr())
@@ -71,7 +71,12 @@ def _device_ptr(host_ptr: int) -> int:
     elsewhere (``hipHostGetDevicePointer``)."""
     if torch.version.hip is None:
         return host_ptr
-    hip = ctypes.CDLL("libamdhip64.so")
+    # The runtime torch loaded (the one that registered the memory), not another copy of it.
+    with open("/proc/self/maps") as maps:
+        path = next((line.split()[-1] for line in maps if "libamdhip64" in line), "libamdhip64.so")
+    hip = ctypes.CDLL(path)
+    hip.hipHostGetDevicePointer.restype = ctypes.c_int
+    hip.hipHostGetDevicePointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
     out = ctypes.c_void_p()
     err = hip.hipHostGetDevicePointer(ctypes.byref(out), ctypes.c_void_p(host_ptr), 0)
     if err or not out.value:

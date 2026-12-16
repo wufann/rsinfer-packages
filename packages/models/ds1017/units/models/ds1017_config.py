@@ -184,6 +184,13 @@ class DSConfig(msgspec.Struct, frozen=True):
         return msgspec.structs.replace(self, num_attention_heads=self.num_attention_heads // tp,
                                        o_groups=self.o_groups // tp, moe_intermediate_size=self.moe_intermediate_size // tp)
 
+    def expert_inter(self, tp: int) -> int:
+        """A routed expert's intermediate rows a rank holds under ``tp`` (``tp_local``'s, the config's alone):
+        a multiple of 256, padded with zero rows (and zero ``w2`` columns), which add nothing. aiter's MXFP4
+        MoE kernels read its packed scales in pieces of 256 values (DS4.1's 2304 / 2 = 1152 -> 1280)."""
+        inter = self.tp_local(tp).moe_intermediate_size
+        return inter if tp == 1 else -(-inter // 256) * 256
+
     @property
     def engram_hash_cols(self) -> int:
         """Hash ids per token and Engram layer: one per n-gram size above 1 and head."""
