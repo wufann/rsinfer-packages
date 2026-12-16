@@ -32,6 +32,11 @@ Weights = Mapping[str, torch.Tensor]
 E4M3 = torch.float8_e4m3fn
 
 
+def region(name: str) -> Any:
+    """A labelled range for the step profile (``RSI_MONO_PROFILE``); free otherwise."""
+    return torch.profiler.record_function(name)
+
+
 class Mono:
     """One rank's monokernel launches and the layers' tensors they read."""
 
@@ -44,6 +49,7 @@ class Mono:
         self.runner.token_par_on = False  # a rank computes every row: no gather after the last layer
         self.generation: tuple[int, int] | None = None
         self.tensors: list[tuple[Any, Any, Any]] = []
+        self.head: torch.Tensor | None = None
         self.timing = os.environ.get("RSI_MONO_TIMING") == "1" and not torch.cuda.is_current_stream_capturing()
         """Eager steps synchronized around each launch, the times printed (a diagnosis, not a mode to serve in)."""
         self.profile_at = int(os.environ.get("RSI_MONO_PROFILE", "0"))
@@ -104,6 +110,8 @@ class Mono:
                     sw2=w["ffn.shared_experts.w2.weight"].view(E4M3), sw2_s=w["ffn.shared_experts.w2.scale"])
                 ffn.check(self.tp, experts)
                 out.append((k1, k2, ffn))
+            # the head in bf16, as SGLang's ParallelLMHead holds it (the model's is fp32, as convert.py makes it)
+            self.head = weights[L.cfg.num_hidden_layers]["head.weight"].to(torch.bfloat16)
         self.generation, self.tensors = key, out
         return out
 
@@ -113,6 +121,9 @@ class Mono:
         """Each token's window as the launches take it: its ring rows oldest first ``[tokens, window]``
         (int32, ``-1`` past its count) and the count ``[tokens]``."""
         L, step = self.layers, self.layers.step
+        if step.get("window_cnt") is not None and step["window"].dtype == torch.int32:
+            # ``begin``'s one kernel made them: the newest first, ``-1`` past the count (K1 reads the count's first)
+            return step["window"][:tokens], step["window_cnt"][:tokens]
         win, ring = L.cfg.sliding_window, L.ring
         pos, slot = step["pos32"][:tokens], step["slot32"][:tokens]
         count = (pos + 1).clamp(max=win)
@@ -158,14 +169,20 @@ class Mono:
         pool = L.kv.bind(source).buffers()
         entries = L.kv.page_size // ratio
         if i == source:
-            L._compress(i, normed, w, pool, entries)
+            with region("mono.compress"):
+                L._compress(i, normed, w, pool, entries)
         h, d, rd = cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim
+        prof = region("mono.index_q")
+        prof.__enter__()
         iq = L.k("ds.linear_fp8@1")(qr, w["attn.indexer.wq_b.weight"], w["attn.indexer.wq_b.scale"],
                                      w["attn.indexer.wq_b.packed"])
         pos32 = step["pos32"][:M]
         q_data, q_scales = L.k("ds.quant_index_q@1")(iq.unflatten(-1, (h, d)), L.cos_sin(i, device), pos32, rd)
         weights = L.k("ds.linear@1")(normed, w["attn.indexer.weights_proj.weight"]) * (d ** -0.5 * h ** -0.5)
+        prof.__exit__(None, None, None)
         lens = self.lens.get(ratio)
+        if lens is None and step.get(("lens32", ratio)) is not None:
+            lens = self.lens[ratio] = step["lens32", ratio][:M]
         if lens is None:
             lens = self.lens[ratio] = torch.div(pos32 + 1, ratio, rounding_mode="floor").to(torch.int32).contiguous()
         width = L.extent[ratio]
@@ -173,10 +190,13 @@ class Mono:
         # every reader stops at the row's length: the width rounds up to whole rows of 16 bytes for the top-k, and
         # of 4 candidate blocks' scores for the candidates' own top-k
         scores = torch.empty((M, max(64, -(-width // 64) * 64)), dtype=torch.float32, device=device)  # an empty one: stride 1
-        indexer.scores_paged(q_data, q_scales, weights, pool["ik"], entries, pages, lens, width, bounded=True,
-                             out=scores[:, :width])
+        with region("mono.scores"):
+            indexer.scores_paged(q_data, q_scales, weights, pool["ik"], entries, pages, lens, width, bounded=True,
+                                 out=scores[:, :width])
         width = scores.shape[1]
         select_candidate_blocks_hip, topk_transform_paged_hip = self.sglang_topk()
+        prof = region("mono.topk")
+        prof.__enter__()
         block = cfg.candidate_block_size
         if i == cfg.candidate_source_layer_id:
             self.candidates = select_candidate_blocks_hip(scores, lens, topk_blocks=cfg.candidate_topk_blocks,
@@ -185,7 +205,9 @@ class Mono:
             scores = scores.masked_fill(~compose.candidate_mask(self.candidates.long(), width, block), float("-inf"))
         table = torch.empty((M, TOPK), dtype=torch.int32, device=device)
         topk_transform_paged_hip(scores, lens, pages, table, entries, None)
-        return table, lens.clamp(max=TOPK)
+        count = lens.clamp(max=TOPK)
+        prof.__exit__(None, None, None)
+        return table, count
 
     def forward(self, model: Any, input_ids: torch.Tensor, positions: torch.Tensor, last_index: torch.Tensor,
                 captured: list[torch.Tensor] | None, weights: Sequence[Weights]) -> torch.Tensor:
@@ -196,9 +218,10 @@ class Mono:
         from torch.profiler import ProfilerActivity, profile
 
         torch.cuda.synchronize()
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
             out = self._forward(model, input_ids, positions, last_index, captured, weights)
             torch.cuda.synchronize()
+        regions = [(a.key, a.device_time_total, a.count) for a in prof.key_averages() if a.key.startswith("mono.")]
         events = [e for e in (prof.events() or []) if e.device_type.name == "CUDA"]
         total: dict[str, list[float]] = {}
         for e in events:
@@ -207,7 +230,26 @@ class Mono:
             t[1] += 1
         busy = sum(t[0] for t in total.values())
         lines = [f"ds1017_mono profile: {input_ids.shape[0]} tokens, {len(events)} kernels, {busy / 1e3:.2f} ms on the device"]
-        for name, (us, n) in sorted(total.items(), key=lambda kv: -kv[1][0])[:40]:
+        for name, us, n in sorted(regions, key=lambda r: -r[1]):
+            lines.append(f"  region {us / 1e3:8.3f} ms {n:4d}x {name}")
+        # each region's kernels, from the first instance of it
+        inside: dict[str, dict[str, list[float]]] = {}
+
+        def walk(e: Any, into: dict[str, list[float]]) -> None:
+            for k in getattr(e, "kernels", []) or []:
+                t = into.setdefault(k.name[:80], [0.0, 0])
+                t[0] += k.duration
+                t[1] += 1
+            for c in e.cpu_children:
+                walk(c, into)
+
+        for e in prof.events() or []:
+            if e.name.startswith("mono.") and e.name not in ("mono.k1", "mono.k2") and e.device_type.name == "CPU":
+                walk(e, inside.setdefault(e.name, {}))
+        for name, ks in inside.items():
+            lines.append(f"  in {name}: " + "; ".join(f"{k} {us:.1f}us x{n}" for k, (us, n) in
+                                                     sorted(ks.items(), key=lambda kv: -kv[1][0])[:12]))
+        for name, (us, n) in sorted(total.items(), key=lambda kv: -kv[1][0])[:25]:
             lines.append(f"  {us / 1e3:8.3f} ms {n:5d}x {name}")
         print("\n".join(lines), file=sys.stderr, flush=True)
         return out
@@ -222,7 +264,8 @@ class Mono:
         targets = sorted(cfg.dspark_target_layer_ids) if captured is not None else []
         self.times: list[tuple[int, bool, float, float, float, float]] = []
         start = self._tick(True)
-        L.begin(input_ids, positions)
+        with region("mono.begin"):
+            L.begin(input_ids, positions)
         step = L.step
         self.lens: dict[int, torch.Tensor] = {}
         self.candidates: torch.Tensor | None = None
@@ -235,7 +278,8 @@ class Mono:
         pre = r.first_pre[:M]
         pos = step["pos"][:M].long().contiguous()
         slot = step["ring_slot32"][:M]
-        win_rows, win_count = self.keys(M)
+        with region("mono.keys"):
+            win_rows, win_count = self.keys(M)
         before = self._tick() - start
         t3 = start
         if targets and self.capture is None:
@@ -245,8 +289,9 @@ class Mono:
             te = self._tick(True)
             if i in cfg.engram_layer_ids:
                 x, res, post, comb = pending
-                settled = res if x is None else L.hc_post(x, res, post, comb)
-                pending = (None, L.engram(i, settled, w), None, None)
+                with region("mono.engram"):
+                    settled = res if x is None else L.hc_post(x, res, post, comb)
+                    pending = (None, L.engram(i, settled, w), None, None)
             ratio = cfg.ratio(i)
             index = ratio > 0 and cfg.index_source(i) == i
             if ratio and not index:
@@ -265,7 +310,8 @@ class Mono:
                 model.hidden_at = (step["rows"], step["pos"])
             x, res, post, comb = pending
             t0 = self._tick(True)
-            r.k1(k1, x, res.contiguous(), post, comb, pre, pos, slot, swa, 1, keys, index=index, aux=aux)
+            with region("mono.k1"):
+                r.k1(k1, x, res.contiguous(), post, comb, pre, pos, slot, swa, 1, keys, index=index, aux=aux)
             t1 = self._tick()
             if index:
                 tables[ratio] = self.select(i, ratio, r.normed[:M], r.qr[:M], w)
@@ -275,7 +321,8 @@ class Mono:
                 pool = L.kv.bind(cfg.kv_source(i)).buffers()["kv"]
                 comp = pool.view(-1, pool.shape[-1])
             t2 = self._tick(True)
-            out = r.k2(k2, ffn, M, pos, swa, 1, comp, 1, slot=slot, keys=keys, index=index)
+            with region("mono.k2"):
+                out = r.k2(k2, ffn, M, pos, swa, 1, comp, 1, slot=slot, keys=keys, index=index)
             t3 = self._tick()
             if self.timing:
                 self.times.append((i, index, t0 - te, t1 - t0, t2 - t1, t3 - t2))
@@ -286,8 +333,10 @@ class Mono:
         idx = last_index if last_index.numel() < M else None
         if x is None:  # the last layer an Engram one with nothing after it: not DS4.1
             raise RuntimeError("monokernel step: the last layer left no pending post")
-        out = L.hc_epilogue_norm(x, res, post, comb, pre, top["norm.weight"], idx)
-        logits = L.linear(out, top["head.weight"])
+        with region("mono.head"):
+            out = L.hc_epilogue_norm(x, res, post, comb, pre, top["norm.weight"], idx)
+            assert self.head is not None
+            logits = torch.nn.functional.linear(out, self.head).float()
         if self.timing and not torch.cuda.is_current_stream_capturing():
             end = self._tick()
             total, tail = end - start, end - t3

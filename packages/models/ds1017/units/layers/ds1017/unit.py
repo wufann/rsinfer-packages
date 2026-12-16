@@ -1156,7 +1156,7 @@ class Layers:
         if (
             self.layout is None
             and positions.device.type == "cuda"
-            and self.mega_decode_attn.get(self.table, False)
+            and (self.mega_decode_attn.get(self.table, False) or self.mono_wanted)
             and win == 128
             and not self.spare
             and (not self.cfg.engram_layer_ids or self.cfg.engram_max_ngram_size == 4)

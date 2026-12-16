@@ -10,7 +10,7 @@
 3. ``decode_begin_meta``: fuses all per-step decode metadata and Engram n-gram tail updates in
    ``Layers.begin()`` into a single Triton kernel launch (capturable in CUDA graphs).
 """
-# pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false
+# pyright: reportMissingImports=false, reportUnknownMemberType=false, reportUnknownVariableType=false, reportOptionalMemberAccess=false
 # pyright: reportUnknownArgumentType=false, reportUntypedFunctionDecorator=false
 # pyright: reportAttributeAccessIssue=false, reportIndexIssue=false, reportCallIssue=false, reportGeneralTypeIssues=false
 
@@ -19,7 +19,10 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from typing import Any
 
-import deep_gemm
+try:  # the NVLink Engram fetch's TMA sizes only (NVIDIA); the rest runs on ROCm too
+    import deep_gemm
+except ImportError:
+    deep_gemm = None
 import torch
 import torch.distributed as dist
 import triton
