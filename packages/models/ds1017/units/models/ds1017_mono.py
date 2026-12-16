@@ -43,15 +43,19 @@ class Mono:
     def __init__(self, layers: Any, tp: int, rank: int, device: torch.device) -> None:
         from sgl_amd_mono.deepseek_v41.gfx950.runner import DSV41MonoRunner  # pyright: ignore[reportMissingImports]
 
-        self.layers, self.tp = layers, tp
+        self.layers, self.tp, self.rank = layers, tp, rank
         # group None: torch.distributed's default (gloo) group, every rank: the peer handles' exchange
         self.runner = DSV41MonoRunner(tp, rank, None, device, shuffled=False)
         self.runner.token_par_on = False  # a rank computes every row: no gather after the last layer
         self.generation: tuple[int, int] | None = None
         self.tensors: list[tuple[Any, Any, Any]] = []
         self.head: torch.Tensor | None = None
+        self.qk: dict[int, torch.Tensor] = {}
         self.timing = os.environ.get("RSI_MONO_TIMING") == "1" and not torch.cuda.is_current_stream_capturing()
         """Eager steps synchronized around each launch, the times printed (a diagnosis, not a mode to serve in)."""
+        self.skip = set(filter(None, os.environ.get("RSI_MONO_SKIP", "").split(",")))
+        """``RSI_MONO_SKIP=select,engram,head,scores,compress``: leave those parts out (wrong tokens; a timing
+        diagnosis of a captured step, where no profiler sees the kernels)."""
         self.profile_at = int(os.environ.get("RSI_MONO_PROFILE", "0"))
         """``RSI_MONO_PROFILE=n``: the n-th eager step's device kernels, summed by name, printed (a diagnosis)."""
         self.steps = 0
@@ -110,8 +114,14 @@ class Mono:
                     sw2=w["ffn.shared_experts.w2.weight"].view(E4M3), sw2_s=w["ffn.shared_experts.w2.scale"])
                 ffn.check(self.tp, experts)
                 out.append((k1, k2, ffn))
-            # the head in bf16, as SGLang's ParallelLMHead holds it (the model's is fp32, as convert.py makes it)
-            self.head = weights[L.cfg.num_hidden_layers]["head.weight"].to(torch.bfloat16)
+            # Engram's q and k weights multiplied, as its gate takes them
+            self.qk = {i: (weights[i]["engram.q_weight"].float() * weights[i]["engram.k_weight"].float()).contiguous()
+                       for i in L.cfg.engram_layer_ids}
+            # this rank's part of the vocabulary of the head, in bf16, as SGLang's ParallelLMHead holds it (the
+            # model's is fp32 and whole, as convert.py makes it); the ranks' logits are gathered after it
+            head = weights[L.cfg.num_hidden_layers]["head.weight"]
+            part = head.shape[0] // self.tp
+            self.head = head[self.rank * part:(self.rank + 1) * part].to(torch.bfloat16).contiguous()
         self.generation, self.tensors = key, out
         return out
 
@@ -130,6 +140,38 @@ class Mono:
         at = pos[:, None] - count[:, None] + 1 + torch.arange(win, dtype=torch.int32, device=pos.device)
         rows = torch.where(at <= pos[:, None], slot[:, None] * ring + at.remainder(ring), -1)
         return rows.to(torch.int32).contiguous(), count.to(torch.int32).contiguous()
+
+    def logits(self, out: torch.Tensor) -> torch.Tensor:
+        """The head over the vocabulary split among the ranks: each rank's part, one all-gather, then the parts
+        side by side in fp32 ``[rows, vocab]`` (every rank samples from the same logits)."""
+        import torch.distributed as dist
+
+        assert self.head is not None
+        local = torch.nn.functional.linear(out, self.head)
+        rows, part = local.shape
+        every = torch.empty((self.tp * rows, part), dtype=local.dtype, device=local.device)
+        dist.all_gather_into_tensor(every, local, group=self.layers.group.device_group)
+        logits = torch.empty((rows, self.tp * part), dtype=torch.float32, device=local.device)
+        logits.view(rows, self.tp, part).copy_(every.view(self.tp, rows, part).transpose(0, 1))
+        return logits
+
+    def engram(self, i: int, pending: tuple[Any, torch.Tensor, Any, Any], w: Weights) -> torch.Tensor:
+        """``Engram.forward`` on the stream the pending post settles (``compose.engram`` after ``hc_post``), in four
+        kernels: the table rows gathered and dequantized where they are, ``wkv``'s FP8 GEMM (two), and the post and
+        the gate fused (``ds1017_mono_triton``)."""
+        from models import ds1017_host, ds1017_mono_triton
+
+        L = self.layers
+        cfg = L.cfg
+        index = cfg.engram_layer_ids.index(i)
+        ids = L.step["hashes"][:, index]
+        tables, scales = L.tables()
+        width, sw = tables[index].shape[-1], scales[index].shape[-1]
+        rows = ds1017_mono_triton.engram_rows(*ds1017_host.device_addresses(tables[index], scales[index],
+                                                                            L.host_addresses), ids, width, sw)
+        kv = L.k("ds.linear_fp8@1")(rows, w["engram.wkv.weight"], w["engram.wkv.scale"], w["engram.wkv.packed"])
+        x, res, post, comb = pending
+        return ds1017_mono_triton.post_gate(x, res, post, comb, kv, self.qk[i], cfg.rms_norm_eps)
 
     def sglang_topk(self) -> tuple[Any, Any]:
         """SGLang's ``select_candidate_blocks_hip`` and ``topk_transform_paged_hip``. Importing SGLang replaces
@@ -168,7 +210,7 @@ class Mono:
         source = cfg.kv_source(i)
         pool = L.kv.bind(source).buffers()
         entries = L.kv.page_size // ratio
-        if i == source:
+        if i == source and "compress" not in self.skip:
             with region("mono.compress"):
                 L._compress(i, normed, w, pool, entries)
         h, d, rd = cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim
@@ -191,8 +233,9 @@ class Mono:
         # of 4 candidate blocks' scores for the candidates' own top-k
         scores = torch.empty((M, max(64, -(-width // 64) * 64)), dtype=torch.float32, device=device)  # an empty one: stride 1
         with region("mono.scores"):
-            indexer.scores_paged(q_data, q_scales, weights, pool["ik"], entries, pages, lens, width, bounded=True,
-                                 out=scores[:, :width])
+            if "scores" not in self.skip:
+                indexer.scores_paged(q_data, q_scales, weights, pool["ik"], entries, pages, lens, width, bounded=True,
+                                     out=scores[:, :width])
         width = scores.shape[1]
         select_candidate_blocks_hip, topk_transform_paged_hip = self.sglang_topk()
         prof = region("mono.topk")
@@ -287,11 +330,10 @@ class Mono:
         for i in range(n):
             w, (k1, k2, ffn) = weights[i], tensors[i]
             te = self._tick(True)
-            if i in cfg.engram_layer_ids:
+            if i in cfg.engram_layer_ids and "engram" not in self.skip:
                 x, res, post, comb = pending
                 with region("mono.engram"):
-                    settled = res if x is None else L.hc_post(x, res, post, comb)
-                    pending = (None, L.engram(i, settled, w), None, None)
+                    pending = (None, self.engram(i, pending, w), None, None)
             ratio = cfg.ratio(i)
             index = ratio > 0 and cfg.index_source(i) == i
             if ratio and not index:
@@ -313,7 +355,10 @@ class Mono:
             with region("mono.k1"):
                 r.k1(k1, x, res.contiguous(), post, comb, pre, pos, slot, swa, 1, keys, index=index, aux=aux)
             t1 = self._tick()
-            if index:
+            if index and "select" in self.skip:
+                tables[ratio] = (r.no_topk[:M], r.no_topk_lens[:M])
+                keys = (win_rows, win_count, *tables[ratio])
+            elif index:
                 tables[ratio] = self.select(i, ratio, r.normed[:M], r.qr[:M], w)
                 keys = (win_rows, win_count, *tables[ratio])
             comp = None
@@ -334,9 +379,11 @@ class Mono:
         if x is None:  # the last layer an Engram one with nothing after it: not DS4.1
             raise RuntimeError("monokernel step: the last layer left no pending post")
         with region("mono.head"):
-            out = L.hc_epilogue_norm(x, res, post, comb, pre, top["norm.weight"], idx)
-            assert self.head is not None
-            logits = torch.nn.functional.linear(out, self.head).float()
+            from kernels import ds1017_triton
+
+            out = ds1017_triton.hc_epilogue_norm(x, res, post, comb, pre, top["norm.weight"], cfg.rms_norm_eps, idx)
+            logits = self.logits(out) if "head" not in self.skip else torch.zeros(
+                out.shape[0], cfg.vocab_size, dtype=torch.float32, device=out.device)
         if self.timing and not torch.cuda.is_current_stream_capturing():
             end = self._tick()
             total, tail = end - start, end - t3

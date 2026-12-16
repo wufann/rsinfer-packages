@@ -90,6 +90,16 @@ def allocate(name: str, shape: tuple[int, ...], group: Any) -> torch.Tensor:
     return HostTable(name.replace(".", "-"), shape, group).tensor
 
 
+def device_addresses(weight: torch.Tensor, scale: torch.Tensor, addresses: dict[int, int]) -> tuple[int, int]:
+    """Where a kernel reads a table's bytes and scales: a host table's mapped device addresses (``addresses``: the
+    caller's cache), or a card's tensors' own."""
+    if weight.is_cuda:
+        return weight.data_ptr(), scale.data_ptr()
+    w, s = (addresses.get(t.data_ptr()) or addresses.setdefault(t.data_ptr(), _device_ptr(t.data_ptr()))
+            for t in (weight, scale))
+    return w, s
+
+
 def rows(weight: torch.Tensor, scale: torch.Tensor, ids: torch.Tensor, addresses: dict[int, int]
          ) -> tuple[torch.Tensor, torch.Tensor]:
     """The rows ``ids`` (any shape, on the device) of a host table's bytes ``weight`` ``[rows, width]`` and
