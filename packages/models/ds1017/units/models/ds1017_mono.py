@@ -20,6 +20,9 @@ launches read them are views of the model's (the expert stacks in aiter's layout
 
 from __future__ import annotations
 
+import os
+import sys
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -41,6 +44,8 @@ class Mono:
         self.runner.token_par_on = False  # a rank computes every row: no gather after the last layer
         self.generation: tuple[int, int] | None = None
         self.tensors: list[tuple[Any, Any, Any]] = []
+        self.timing = os.environ.get("RSI_MONO_TIMING") == "1" and not torch.cuda.is_current_stream_capturing()
+        """Eager steps synchronized around each launch, the times printed (a diagnosis, not a mode to serve in)."""
         self.capture: torch.Tensor | None = None
         """DSpark's captures ``[48, targets * dim]``: K1 writes each target layer's block."""
 
@@ -130,6 +135,8 @@ class Mono:
         top = weights[n]
         tensors = self.weights(weights, (model.weights.bind("").generation, model.weights.fills))
         targets = sorted(cfg.dspark_target_layer_ids) if captured is not None else []
+        self.times: list[tuple[int, float, float, float]] = []
+        start = self._tick()
         L.begin(input_ids, positions)
         step = L.step
         M = input_ids.shape[0]
@@ -165,7 +172,9 @@ class Mono:
                 captured.append(aux)
                 model.hidden_at = (step["rows"], step["pos"])
             x, res, post, comb = pending
+            t0 = self._tick()
             r.k1(k1, x, res.contiguous(), post, comb, pre, pos, slot, swa, 1, keys, index=index, aux=aux)
+            t1 = self._tick()
             if index:
                 iq = L.k("ds.linear_fp8@1")(r.qr[:M], w["attn.indexer.wq_b.weight"], w["attn.indexer.wq_b.scale"],
                                              w["attn.indexer.wq_b.packed"])
@@ -175,7 +184,11 @@ class Mono:
             if ratio:
                 pool = L.kv.bind(cfg.kv_source(i)).buffers()["kv"]
                 comp = pool.view(-1, pool.shape[-1])
+            t2 = self._tick()
             out = r.k2(k2, ffn, M, pos, swa, 1, comp, 1, slot=slot, keys=keys, index=index)
+            t3 = self._tick()
+            if self.timing:
+                self.times.append((i, t1 - t0, t2 - t1, t3 - t2))
             x, res, post, comb, pre = out
             pending = (x, res, post.view(M, -1), comb)
         L.end()
@@ -184,4 +197,17 @@ class Mono:
         if x is None:  # the last layer an Engram one with nothing after it: not DS4.1
             raise RuntimeError("monokernel step: the last layer left no pending post")
         out = L.hc_epilogue_norm(x, res, post, comb, pre, top["norm.weight"], idx)
-        return L.linear(out, top["head.weight"])
+        logits = L.linear(out, top["head.weight"])
+        if self.timing and not torch.cuda.is_current_stream_capturing():
+            total = self._tick() - start
+            k1, between, k2 = (sum(t[j] for t in self.times) for j in (1, 2, 3))
+            slow = sorted(self.times, key=lambda t: -max(t[1:]))[:3]
+            print(f"ds1017_mono: {M} tokens {1e3 * total:.1f} ms: K1 {1e3 * k1:.1f}, between {1e3 * between:.1f}, "
+                  f"K2 {1e3 * k2:.1f}; slowest {[(i, round(1e3 * a, 1), round(1e3 * b, 1), round(1e3 * c, 1)) for i, a, b, c in slow]}",
+                  file=sys.stderr, flush=True)
+        return logits
+
+    def _tick(self) -> float:
+        if self.timing and not torch.cuda.is_current_stream_capturing():
+            torch.cuda.synchronize()
+        return time.perf_counter()
