@@ -44,11 +44,16 @@ def _dequant(values, scales, ROWS: tl.constexpr, DIM: tl.constexpr):
 @triton.jit
 def _scores_kernel(q_ptr, qs_ptr, w_ptr, cache_ptr, table_ptr, lens_ptr, out_ptr, width,
                    stride_q, stride_qs, stride_w, stride_table, stride_out,
-                   HEADS: tl.constexpr, DIM: tl.constexpr, ENTRIES: tl.constexpr, BLOCK: tl.constexpr):
+                   HEADS: tl.constexpr, DIM: tl.constexpr, ENTRIES: tl.constexpr, BLOCK: tl.constexpr,
+                   BOUNDED: tl.constexpr = False):
     """Grid (queries, key tiles): ``out[i, j]`` for the ``BLOCK`` keys of tile ``j``, ``-inf`` past
-    the query's ``lens``. Page ``p`` of the cache: ``ENTRIES`` keys' values, then their scales."""
+    the query's ``lens``. Page ``p`` of the cache: ``ENTRIES`` keys' values, then their scales.
+    ``BOUNDED``: a tile wholly past the query's ``lens`` writes nothing (its scores are left as they were)."""
     i = tl.program_id(0)
     tile = tl.program_id(1)
+    if BOUNDED:
+        if tile * BLOCK >= tl.load(lens_ptr + i):
+            return
     heads = tl.arange(0, HEADS)
     half = tl.arange(0, DIM // 2)
     groups = tl.arange(0, DIM // 32)
@@ -186,14 +191,18 @@ def scores_rows(q_data: torch.Tensor, q_scales: torch.Tensor, weights: torch.Ten
 
 
 def scores_paged(q_data: torch.Tensor, q_scales: torch.Tensor, weights: torch.Tensor, cache: torch.Tensor,
-                 entries: int, block_table: torch.Tensor, lens: torch.Tensor, width: int) -> torch.Tensor:
+                 entries: int, block_table: torch.Tensor, lens: torch.Tensor, width: int, bounded: bool = False,
+                 out: torch.Tensor | None = None) -> torch.Tensor:
     """Each query's scores ``[n, width]`` fp32 over the first ``width`` keys of its row, read through
     its pages ``block_table`` ``[n, pages]``; ``-inf`` from its ``lens`` on (the table there is not read).
+    ``bounded``: only the tiles a query reaches are written, the rest of its row left unspecified (for a
+    choice that reads each row up to its length: a decode step's width is the longest context's).
     ``q_data`` ``[n, heads, dim / 2]`` FP4 bytes, ``q_scales`` ``[n, heads, dim / 32]`` ue8m0 bytes,
     ``weights`` ``[n, heads]``; ``cache`` the keys' bytes ``[slots, dim / 2 + dim / 32]``."""
     n, heads, half = q_data.shape
     dim = half * 2
-    out = torch.empty((n, width), dtype=torch.float32, device=q_data.device)
+    if out is None:
+        out = torch.empty((n, width), dtype=torch.float32, device=q_data.device)
     if n == 0 or width == 0:
         return out
     q_data, q_scales = q_data.reshape(n, -1).contiguous(), q_scales.reshape(n, -1).contiguous()
@@ -204,5 +213,5 @@ def scores_paged(q_data: torch.Tensor, q_scales: torch.Tensor, weights: torch.Te
         q_data, q_scales, weights, cache.view(torch.uint8), table, lens, out, width,
         q_data.stride(0), q_scales.stride(0), weights.stride(0), table.stride(0), out.stride(0),
         # One warp for DeepSeek-V4.1's 32 index heads: 11 us against 19 us on four (8 queries, 2560 keys).
-        HEADS=heads, DIM=dim, ENTRIES=entries, BLOCK=TILE, num_warps=1 if heads <= 32 else 4)
+        HEADS=heads, DIM=dim, ENTRIES=entries, BLOCK=TILE, BOUNDED=bounded, num_warps=1 if heads <= 32 else 4)
     return out

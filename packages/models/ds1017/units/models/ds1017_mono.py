@@ -49,6 +49,7 @@ class Mono:
         self.profile_at = int(os.environ.get("RSI_MONO_PROFILE", "0"))
         """``RSI_MONO_PROFILE=n``: the n-th eager step's device kernels, summed by name, printed (a diagnosis)."""
         self.steps = 0
+        self._topk: tuple[Any, Any] | None = None
         self.capture: torch.Tensor | None = None
         """DSpark's captures ``[48, targets * dim]``: K1 writes each target layer's block."""
 
@@ -119,15 +120,72 @@ class Mono:
         rows = torch.where(at <= pos[:, None], slot[:, None] * ring + at.remainder(ring), -1)
         return rows.to(torch.int32).contiguous(), count.to(torch.int32).contiguous()
 
-    def chosen(self, chosen: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The indexer's choice (cache rows ascending, ``-1`` after them) as K2's top-k table: 512 wide
-        (``TOPK``), int32, and how many a token has."""
+    def sglang_topk(self) -> tuple[Any, Any]:
+        """SGLang's ``select_candidate_blocks_hip`` and ``topk_transform_paged_hip``. Importing SGLang replaces
+        ``triton.next_power_of_2`` with a plain function (``srt/utils/triton_utils.py``), and a kernel that calls
+        it inside (aiter's ``mhc_fused_post_pre_delayed_rmsnorm``) no longer compiles: Triton's own is put back."""
+        if self._topk is None:
+            import triton  # pyright: ignore[reportMissingImports]
+
+            own = triton.next_power_of_2
+            try:
+                from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (  # pyright: ignore[reportMissingImports]
+                    select_candidate_blocks_hip,
+                    topk_transform_paged_hip,
+                )
+            finally:
+                triton.next_power_of_2 = own
+            self._topk = (select_candidate_blocks_hip, topk_transform_paged_hip)
+        return self._topk
+
+    def select(self, i: int, ratio: int, normed: torch.Tensor, qr: torch.Tensor, w: Weights
+               ) -> tuple[torch.Tensor, torch.Tensor]:
+        """An index source between K1 and K2, as SGLang's decode does it (``spec.py``'s ``_select``): a KV
+        source compresses its normed input (``Layers._compress``); the indexer scores each row's latents up to
+        its length only (a captured step's width is the longest context's), and SGLang's top-k
+        (``topk_transform_paged_hip``) writes the 512 best as cache rows straight into K2's table. The
+        candidate source also picks its blocks (``select_candidate_blocks_hip``), which the indexers after it
+        choose in. Returns the table ``[rows, 512]`` int32 and each row's count."""
         from sgl_amd_mono.deepseek_v41.gfx950.attention.plan import TOPK  # pyright: ignore[reportMissingImports]
 
-        c = chosen.to(torch.int32)
-        if c.shape[1] < TOPK:
-            c = torch.nn.functional.pad(c, (0, TOPK - c.shape[1]), value=-1)
-        return c.contiguous(), (c >= 0).sum(-1, dtype=torch.int32)
+        from kernels import ds1017_compose as compose
+        from kernels.rocm import indexer  # pyright: ignore[reportMissingImports]  (kernels-rocm: the aiter backend's)
+
+        L = self.layers
+        cfg, step = L.cfg, L.step
+        M, device = normed.shape[0], normed.device
+        source = cfg.kv_source(i)
+        pool = L.kv.bind(source).buffers()
+        entries = L.kv.page_size // ratio
+        if i == source:
+            L._compress(i, normed, w, pool, entries)
+        h, d, rd = cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim
+        iq = L.k("ds.linear_fp8@1")(qr, w["attn.indexer.wq_b.weight"], w["attn.indexer.wq_b.scale"],
+                                     w["attn.indexer.wq_b.packed"])
+        pos32 = step["pos32"][:M]
+        q_data, q_scales = L.k("ds.quant_index_q@1")(iq.unflatten(-1, (h, d)), L.cos_sin(i, device), pos32, rd)
+        weights = L.k("ds.linear@1")(normed, w["attn.indexer.weights_proj.weight"]) * (d ** -0.5 * h ** -0.5)
+        lens = self.lens.get(ratio)
+        if lens is None:
+            lens = self.lens[ratio] = torch.div(pos32 + 1, ratio, rounding_mode="floor").to(torch.int32).contiguous()
+        width = L.extent[ratio]
+        pages = step["pages32"][:M]
+        # every reader stops at the row's length: the width rounds up to whole rows of 16 bytes for the top-k, and
+        # of 4 candidate blocks' scores for the candidates' own top-k
+        scores = torch.empty((M, max(64, -(-width // 64) * 64)), dtype=torch.float32, device=device)  # an empty one: stride 1
+        indexer.scores_paged(q_data, q_scales, weights, pool["ik"], entries, pages, lens, width, bounded=True,
+                             out=scores[:, :width])
+        width = scores.shape[1]
+        select_candidate_blocks_hip, topk_transform_paged_hip = self.sglang_topk()
+        block = cfg.candidate_block_size
+        if i == cfg.candidate_source_layer_id:
+            self.candidates = select_candidate_blocks_hip(scores, lens, topk_blocks=cfg.candidate_topk_blocks,
+                                                          block_size=block).ids
+        elif 0 <= cfg.candidate_source_layer_id < i and self.candidates is not None:
+            scores = scores.masked_fill(~compose.candidate_mask(self.candidates.long(), width, block), float("-inf"))
+        table = torch.empty((M, TOPK), dtype=torch.int32, device=device)
+        topk_transform_paged_hip(scores, lens, pages, table, entries, None)
+        return table, lens.clamp(max=TOPK)
 
     def forward(self, model: Any, input_ids: torch.Tensor, positions: torch.Tensor, last_index: torch.Tensor,
                 captured: list[torch.Tensor] | None, weights: Sequence[Weights]) -> torch.Tensor:
@@ -162,10 +220,14 @@ class Mono:
         top = weights[n]
         tensors = self.weights(weights, (model.weights.bind("").generation, model.weights.fills))
         targets = sorted(cfg.dspark_target_layer_ids) if captured is not None else []
-        self.times: list[tuple[int, float, float, float]] = []
-        start = self._tick()
+        self.times: list[tuple[int, bool, float, float, float, float]] = []
+        start = self._tick(True)
         L.begin(input_ids, positions)
         step = L.step
+        self.lens: dict[int, torch.Tensor] = {}
+        self.candidates: torch.Tensor | None = None
+        tables: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        """Ratio -> the last index source's top-k table: the layers after it read the same."""
         M = input_ids.shape[0]
         dim = cfg.hidden_size
         h = model.embedding.embed(input_ids, top["embed.weight"]).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous()
@@ -174,10 +236,13 @@ class Mono:
         pos = step["pos"][:M].long().contiguous()
         slot = step["ring_slot32"][:M]
         win_rows, win_count = self.keys(M)
+        before = self._tick() - start
+        t3 = start
         if targets and self.capture is None:
             self.capture = h.new_empty(48, len(targets) * dim)
         for i in range(n):
             w, (k1, k2, ffn) = weights[i], tensors[i]
+            te = self._tick(True)
             if i in cfg.engram_layer_ids:
                 x, res, post, comb = pending
                 settled = res if x is None else L.hc_post(x, res, post, comb)
@@ -185,7 +250,7 @@ class Mono:
             ratio = cfg.ratio(i)
             index = ratio > 0 and cfg.index_source(i) == i
             if ratio and not index:
-                topk = self.chosen(step["chosen", ratio])
+                topk = tables[ratio]
             else:  # a window-only layer reads none; an index source's choice comes after K1
                 topk = (r.no_topk, r.no_topk_lens)
             keys = (win_rows, win_count, *topk)
@@ -199,23 +264,21 @@ class Mono:
                 captured.append(aux)
                 model.hidden_at = (step["rows"], step["pos"])
             x, res, post, comb = pending
-            t0 = self._tick()
+            t0 = self._tick(True)
             r.k1(k1, x, res.contiguous(), post, comb, pre, pos, slot, swa, 1, keys, index=index, aux=aux)
             t1 = self._tick()
             if index:
-                iq = L.k("ds.linear_fp8@1")(r.qr[:M], w["attn.indexer.wq_b.weight"], w["attn.indexer.wq_b.scale"],
-                                             w["attn.indexer.wq_b.packed"])
-                _, chosen = L._compressed(i, r.normed[:M], iq, w)
-                keys = (win_rows, win_count, *self.chosen(chosen))
+                tables[ratio] = self.select(i, ratio, r.normed[:M], r.qr[:M], w)
+                keys = (win_rows, win_count, *tables[ratio])
             comp = None
             if ratio:
                 pool = L.kv.bind(cfg.kv_source(i)).buffers()["kv"]
                 comp = pool.view(-1, pool.shape[-1])
-            t2 = self._tick()
+            t2 = self._tick(True)
             out = r.k2(k2, ffn, M, pos, swa, 1, comp, 1, slot=slot, keys=keys, index=index)
             t3 = self._tick()
             if self.timing:
-                self.times.append((i, t1 - t0, t2 - t1, t3 - t2))
+                self.times.append((i, index, t0 - te, t1 - t0, t2 - t1, t3 - t2))
             x, res, post, comb, pre = out
             pending = (x, res, post.view(M, -1), comb)
         L.end()
@@ -226,15 +289,26 @@ class Mono:
         out = L.hc_epilogue_norm(x, res, post, comb, pre, top["norm.weight"], idx)
         logits = L.linear(out, top["head.weight"])
         if self.timing and not torch.cuda.is_current_stream_capturing():
-            total = self._tick() - start
-            k1, between, k2 = (sum(t[j] for t in self.times) for j in (1, 2, 3))
-            slow = sorted(self.times, key=lambda t: -max(t[1:]))[:3]
-            print(f"ds1017_mono: {M} tokens {1e3 * total:.1f} ms: K1 {1e3 * k1:.1f}, between {1e3 * between:.1f}, "
-                  f"K2 {1e3 * k2:.1f}; slowest {[(i, round(1e3 * a, 1), round(1e3 * b, 1), round(1e3 * c, 1)) for i, a, b, c in slow]}",
-                  file=sys.stderr, flush=True)
+            end = self._tick()
+            total, tail = end - start, end - t3
+            parts = []
+            for kind in (False, True):
+                rows = [t for t in self.times if t[1] == kind]
+                if rows:
+                    avg = [1e3 * sum(t[j] for t in rows) / len(rows) for j in (2, 3, 4, 5)]
+                    parts.append(f"{'index' if kind else 'other'} x{len(rows)} avg ms: pre {avg[0]:.3f} K1 {avg[1]:.3f} "
+                                 f"glue {avg[2]:.3f} K2 {avg[3]:.3f}")
+            print(f"ds1017_mono: {M} tokens {1e3 * total:.2f} ms (synchronized, ranks barriered): before {1e3 * before:.2f}, "
+                  f"after {1e3 * tail:.2f}; " + "; ".join(parts), file=sys.stderr, flush=True)
         return logits
 
-    def _tick(self) -> float:
+    def _tick(self, barrier: bool = False) -> float:
+        """With ``timing``: the device synchronized, and with ``barrier`` the ranks too (a launch then starts on
+        every rank at once: its time is its own, not a wait for a slower rank)."""
         if self.timing and not torch.cuda.is_current_stream_capturing():
             torch.cuda.synchronize()
+            if barrier:
+                import torch.distributed as dist
+
+                dist.barrier()
         return time.perf_counter()
