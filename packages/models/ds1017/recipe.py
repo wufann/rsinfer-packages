@@ -22,6 +22,8 @@ from deploy.models.hf import TOKENIZER_FILES, cut, read_config
 NAME = "ds1017"
 SERVED_NAME = "DeepSeek-V4.1-Flash"
 PAGE_SIZE = 128
+SLOT_SPARE = 128
+"""Spare slot ring entries with DSpark (``dsv4.slot_spare``): the window ring stays a multiple of 128."""
 """``--page-size`` by default: DeepInfer's block of tokens: a page holds 64 latents at a ratio of 2, as its kernels take them."""
 ARCHITECTURES = frozenset({"DeepseekV41ForCausalLM"})
 MODEL_TYPES = frozenset({"deepseek_v41", "deepseek_v41_text"})
@@ -66,7 +68,9 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
             "--out <dir>` and serve that directory"
         )
     model_cfg = DSConfig.from_hf(cfg)
-    decls = states(model_cfg, args.page_size)
+    # DSpark's verify steps take a block and the token before it a row: the slot rings get that many more entries.
+    spare = SLOT_SPARE if str(getattr(args, "speculative_algorithm", "") or "").lower() == "dspark" else 0
+    decls = states(model_cfg, args.page_size, spare)
     clip = getattr(args, "yoco_clip", 0)
     mask = getattr(args, "yoco_mask", False)
     if clip < 0 or (mask and not clip):
@@ -99,6 +103,7 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     bos = settings.is_file() and bool(json.loads(settings.read_text()).get("bos_token"))
     return {"alloc.states": msgspec.json.decode(msgspec.json.encode(decls)), "model.dtype": "bf16",
             "dsv4.backend": args.ds_backend, "state.swa.cuda_copy": args.ds_backend == "deepinfer",
+            "dsv4.slot_spare": spare,
             "frontend.add_bos": bos, **comm,
             "dsv4.yoco_mode": ("mask" if mask else "compact") if clip else "off",
             "dsv4.yoco_keep_tokens": clip or 140, "alloc.prefix_replay_tokens": max(clip, 1),

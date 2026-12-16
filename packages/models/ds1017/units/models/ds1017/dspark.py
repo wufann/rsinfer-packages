@@ -92,18 +92,16 @@ class DSparkDrafter:
 
     def step_draft(self, idx: torch.Tensor, starts: torch.Tensor, accepts: torch.Tensor, last_tokens: torch.Tensor,
                    target_hidden: torch.Tensor) -> torch.Tensor:
-        """After a verify step of ``block + 1`` tokens a row: the accepted ones' states into the rings, then
-        a block from the token the target sampled after them."""
-        at = self.model.hidden_at
-        assert at is not None, "forward_hidden ran before"
-        tok_rows, tok_pos = at
-        d = self.block + 1
-        lane_start = starts.long().repeat_interleave(d)
-        lane_accept = accepts.long().repeat_interleave(d)
-        keep = tok_pos < lane_start + lane_accept
-        self._keep(tok_rows[keep], tok_pos[keep], target_hidden[keep])
-        row_index = tok_rows.view(-1, d)[:, 0]
-        return self._draft(row_index.long(), last_tokens.view(-1).long(), (starts + accepts).long())
+        """After a verify step of ``block + 1`` tokens a row (``idx``: the rows, as the layers number them):
+        the accepted ones' states into the rings, then a block from the token the target sampled after
+        them. A replayed graph's step leaves ``hidden_at`` as the last eager forward set it, so the rows and
+        positions come from here."""
+        d, n = self.block + 1, idx.numel()
+        tok_rows = idx.long().repeat_interleave(d)
+        tok_pos = starts.long().repeat_interleave(d) + torch.arange(d, device=idx.device).repeat(n)
+        keep = tok_pos < (starts + accepts).long().repeat_interleave(d)
+        self._keep(tok_rows[keep], tok_pos[keep], target_hidden[:n * d][keep])
+        return self._draft(idx.long(), last_tokens.view(-1).long(), (starts + accepts).long())
 
     # ---------------------------------------------------------------- the draft's math
 

@@ -12,19 +12,23 @@ position, a step runs any number of tokens of each, and the caches are the store
 byte formats (``kernels.ds1017_formats``), which its kernels read:
 
 - The window KV is a ring per request and layer (``state.swa.slots@1``, ``ring``, one page of
-  ``window`` FP8 records): position ``p`` at entry ``p % window``.
+  ``window + spare`` FP8 records): position ``p`` at entry ``p % (window + spare)``.
 - Compressed latents and the indexer's keys are paged (``state.kv.paged@1``, ``kv`` and ``ik`` of the
   source layer), ``page_size / ratio`` a page: the latent of tokens ``[j * ratio, (j + 1) * ratio)``
   at row ``slot(j * ratio) / ratio``, ``slot`` the token slot.
-- A group still filling (``cstate``: score and KV of each member) and the tokens an n-gram reaches
-  back to (``tail``) are in the request's slot.
+- A group still filling (``cstate``: score and KV of each member, ``ratio + spare`` entries by position)
+  and the tokens an n-gram reaches back to (``tail``: the latest first; with spare entries, a ring of
+  ``ngram + spare`` by position) are in the request's slot. ``spare`` (``dsv4.slot_spare``) lets a decode
+  row take ``spare + 1`` tokens a step (a speculative step's): none of them writes over an entry another
+  reads, and a rejected one only over entries a later step writes again first.
 
 The order of a token's keys is that implementation's (the window oldest first, then the chosen
 latents by position), which its attention kernel's result depends on in the last bit.
 
 Two ways to lay a step out (``prepare``), as DeepInfer's decode and prefill:
 
-- A decode step (one token per row) derives everything on the device from the rows' table indices
+- A decode step (one token per row; a verify step's ``draft_tokens``) derives everything on the device from
+  the rows' table indices
   and positions, with fixed shapes: a graph records it. It attends in the caches
   (``ds.cache_attn@1``) and the indexer reads the keys through the rows' pages
   (``ds.index_topk_paged@1``). A graph bucket scores the indexer over ``batch.max_context_len``
@@ -132,10 +136,14 @@ class PrefixSnapshot:
     ring_tok: torch.Tensor
     ring_dst32: torch.Tensor
     cstate: Mapping[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    cuts: torch.Tensor
+    """Each checkpoint's position (its token count)."""
+    spans: torch.Tensor
+    """Each checkpoint's tokens in this step's chunk of its row."""
 
     @classmethod
     def prepare(cls, batch: PersistentBatch, plan: BatchPlan, cfg: DSConfig, device: torch.device,
-                slots: Any, encoder_ratios: Sequence[int]) -> PrefixSnapshot | None:
+                slots: Any, encoder_ratios: Sequence[int], spare: int = 0) -> PrefixSnapshot | None:
         tracked, destinations, cutoffs = batch.track(SLOT_KIND)
         if not tracked:
             return None
@@ -172,14 +180,15 @@ class PrefixSnapshot:
         ring_tok = (ends_d[:, None] + back_w).clamp_min(0).flatten()
         ring_valid = back_w[None, :] >= -spans_d[:, None]
         ring_pos = cuts_d[:, None] + back_w
-        ring_dst32 = torch.where(ring_valid, slots_d[:, None] * win + ring_pos % win, -1).flatten().to(torch.int32)
+        ring = win + spare
+        ring_dst32 = torch.where(ring_valid, slots_d[:, None] * ring + ring_pos % ring, -1).flatten().to(torch.int32)
         cstate: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         for ratio in encoder_ratios:
             if ratio <= 1:
                 continue
             if min(spans) >= ratio:
                 back_r = torch.arange(-ratio, 0, device=device)
-                cstate[ratio] = (slots_d[:, None], (cuts_d[:, None] + back_r) % ratio, ends_d[:, None] + back_r)
+                cstate[ratio] = (slots_d[:, None], (cuts_d[:, None] + back_r) % (ratio + spare), ends_d[:, None] + back_r)
             else:
                 c_slots: list[int] = []
                 c_cols: list[int] = []
@@ -188,87 +197,32 @@ class PrefixSnapshot:
                     m = min(span_i, ratio)
                     for k in range(-m, 0):
                         c_slots.append(d1)
-                        c_cols.append((cut_i + k) % ratio)
+                        c_cols.append((cut_i + k) % (ratio + spare))
                         c_toks.append(end_i + k)
                 tri = on_device(torch.tensor([c_slots, c_cols, c_toks], dtype=torch.int64), device)
                 cstate[ratio] = (tri[0], tri[1], tri[2])
-        return cls(slots_d, ends_d, ring_tok, ring_dst32, cstate)
+        return cls(slots_d, ends_d, ring_tok, ring_dst32, cstate, cuts_d, spans_d)
 
 
 @dataclass
 class Verify:
-    """A verify step's rows (``d`` tokens each from ``starts``), their slot items in ``swa.slots``, and
-    what the step overwrites there as it was before: each layer's ring entries at the step's positions,
-    the compressors' groups still filling (``cstate``), the Engram look-back (``tail``). During the step
-    the compressors' inputs (``pooled``) and the tokens' compressed ids are kept, so that the states
-    after any of its tokens can be made (``rewind``)."""
+    """A verify step's rows and their slot items in ``swa.slots``, and the ``StateTrack`` slot of the
+    rows that keep a prefix cache checkpoint inside it. Nothing is undone after it: with spare ring
+    entries (``dsv4.slot_spare``) a rejected token only wrote entries a later step writes again before
+    anything reads them."""
 
     rows: list[int]
-    starts: list[int]
     slots: list[int]
-    tokens: int
     tracks: dict[int, int]
-    ring: dict[int, torch.Tensor]
-    cstate: dict[int, torch.Tensor]
-    tail: torch.Tensor | None
-    pooled: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict[int, tuple[torch.Tensor, torch.Tensor]])
-    compressed: torch.Tensor | None = None
 
     @classmethod
     def before(cls, layers: Any, batch: PersistentBatch, plan: BatchPlan) -> Verify:
-        cfg, slots = layers.cfg, layers.slots
         rows = [int(r) for r in plan.rows.values()]
-        starts = [int(p) for p in plan.positions.values()]
-        d = int(plan.draft_tokens)
-        if any(int(n) != d for n in plan.num_tokens.values()):
-            raise ValueError("a verify step has its draft tokens in every row")
         table = layers.batch_tables[f"slots.{SLOT_KIND}"]
-        device = table.device
-        slot_ids = table[torch.tensor([r + 1 for r in rows], dtype=torch.long, device=device)].long()
-        win = cfg.sliding_window
-        cols = (torch.tensor(starts, dtype=torch.long, device=device)[:, None] + torch.arange(d, device=device)) % win
-        ring: dict[int, torch.Tensor] = {}
-        cstate: dict[int, torch.Tensor] = {}
-        for layer in range(cfg.num_hidden_layers):
-            held = slots.bind(layer).buffers()
-            ring[layer] = held["ring"][slot_ids[:, None], cols].clone()
-            if "cstate" in held:
-                cstate[layer] = held["cstate"][slot_ids].clone()
-        tail = (slots.bind(layers.engram_first).buffers()["tail"][slot_ids].clone()
-                if cfg.engram_layer_ids and cfg.engram_max_ngram_size > 1 else None)
+        slot_ids = table[torch.tensor([r + 1 for r in rows], dtype=torch.long, device=table.device)]
         tracked, destinations, _ = batch.track(SLOT_KIND)
         tracks = {int(r): int(dst) + 1 for r, dst in zip(tracked, destinations, strict=True)}
-        return cls(rows, starts, [int(s) for s in slot_ids.tolist()], d, tracks, ring, cstate, tail)
-
-    def rewind(self, layers: Any, i: int, dst: int, upto: int) -> None:
-        """Slot item ``dst``, which holds row ``i``'s states as after the whole step, as after the token at
-        position ``upto``: the ring entries of the positions after it back as they were, the groups still
-        filling and the look-back made again from before the step and the tokens up to it."""
-        cfg, slots = layers.cfg, layers.slots
-        start, d, win = self.starts[i], self.tokens, cfg.sliding_window
-        undone = list(range(upto + 1 - start, d))
-        if undone:
-            device = self.ring[0].device
-            j = torch.tensor(undone, dtype=torch.long, device=device)
-            cols = (start + j) % win
-            for layer, before in self.ring.items():
-                slots.bind(layer).buffers()["ring"][dst, cols] = before[i, j]
-        for layer, before in self.cstate.items():
-            state = slots.bind(layer).buffers()["cstate"]
-            state[dst] = before[i]
-            ratio = cfg.ratio(layer)
-            if (upto + 1) % ratio == 0 or layer not in self.pooled:
-                continue  # the group ends at ``upto``: nothing is filling
-            score, kv = self.pooled[layer]
-            for pos in range(max(upto - upto % ratio, start), upto + 1):
-                token = i * d + pos - start
-                state[dst, pos % ratio, 0] = score[token].to(state.dtype)
-                state[dst, pos % ratio, 1] = kv[token].to(state.dtype)
-        if self.tail is not None and self.compressed is not None:
-            tail = slots.bind(layers.engram_first).buffers()["tail"]
-            n = tail.shape[1]
-            taken = self.compressed[i * d:i * d + upto + 1 - start].flip(0)
-            tail[dst] = torch.cat([taken, self.tail[i]])[:n]
+        return cls(rows, [int(s) for s in slot_ids.tolist()], tracks)
 
 
 @dataclass(frozen=True)
@@ -326,6 +280,12 @@ class Layers:
                 raise ValueError("bounded replay needs Engram layers before the decoder boundary")
             if config["alloc.radix_cache"] and config["alloc.prefix_replay_tokens"] < self.yoco_keep:
                 raise ValueError("bounded replay with the prefix cache requires alloc.prefix_replay_tokens >= dsv4.yoco_keep_tokens")
+        self.spare = int(config["dsv4.slot_spare"]) if "dsv4.slot_spare" in config else 0
+        self.ring = cfg.sliding_window + self.spare
+        """Entries of a request's window ring: a position's record is at ``position % ring``."""
+        self.tail_ring = (cfg.engram_max_ngram_size + self.spare) if self.spare else 0
+        """With spare entries, the Engram look-back is a ring by position too (``position % tail_ring``);
+        0: the last tokens, the latest first."""
         self._replay_rows: tuple[list[int], list[int], list[int], list[bool], list[int]] | None = None
         self._replay: yoco.Replay | None = None
         self._verify: Verify | None = None
@@ -523,7 +483,7 @@ class Layers:
                 if cfg.hc_mult == 4:
                     fast_triton.hc_epilogue_norm(xh, hh, pm, cm, pm, nw_h, eps, None)
                     fast_triton.hc_epilogue_norm(xh, hh, pm, cm, pm, nw_h, eps, li)
-                if win == 128 and (not cfg.engram_layer_ids or cfg.engram_max_ngram_size == 4):
+                if win == 128 and not self.spare and (not cfg.engram_layer_ids or cfg.engram_max_ngram_size == 4):
                     has_eng = bool(cfg.engram_layer_ids)
                     num_p = max(1, -(-self.max_context_len // page))
                     mb = fast_triton.alloc_decode_meta_buffers(n, win, num_p, has_eng, device)
@@ -690,62 +650,59 @@ class Layers:
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
         self._sync_flags()
         self._verify = None
-        if plan.draft_tokens and key.phase == "decode":  # a prefill's plan names the draft tokens too
-            if key.bucket:
-                raise ValueError("layers.ds1017 verifies drafts in eager steps only (no verify graphs yet)")
-            # A verify step is laid out on the host as a chunk of each row (DSpark's drafts after its last
-            # token), its slot states kept as they were so that ``commit`` can rewind what it rejects.
-            self.table = "prefill"
-            self.bucket = 0
-            self.batch_tables = batch.binding.buffers()
-            self._verify = Verify.before(self, batch, plan)
-            self._snapshot = None
-            self._prepare_laid_out(plan, has_yoco=False, verify=True)
-            return
+        # A verify step (a decode plan with draft tokens; a prefill's plan names them too) is a decode
+        # step of ``draft_tokens`` tokens a row, each at its own position: the slot rings' spare entries
+        # keep them from writing over what another reads.
+        per_row = int(plan.draft_tokens) if plan.draft_tokens and key.phase == "decode" else 1
+        if per_row > 1 and per_row > self.spare + 1:
+            raise ValueError(f"a verify step of {per_row} tokens a row needs dsv4.slot_spare >= {per_row - 1}, "
+                             f"not {self.spare}")
         self.table = GRAPH if key.bucket else key.phase
         self.bucket = key.bucket
         self.batch_tables = batch.binding.buffers()
         device = self.batch_tables["req_to_token"].device
-        rows = [int(r) + 1 for r in plan.rows.values()]
-        starts = [int(p) for p in plan.positions.values()]
+        rows = [int(r) + 1 for r in plan.rows.values() for _ in range(per_row)]  # a row's tokens in order
+        starts = [int(p) + j for p in plan.positions.values() for j in range(per_row)]
         self.step = {}
         self._full_kv_stored = False
         self._replay_rows = None
         self._replay = None
         has_yoco = key.phase != "decode" and self.yoco_mode != "off" and bool(len(plan.prompt_lengths))
         enc_ratios = self._encoder_ratios if has_yoco else self._all_ratios
-        self._snapshot = (PrefixSnapshot.prepare(batch, plan, self.cfg, device, self.slots, enc_ratios)
+        self._snapshot = (PrefixSnapshot.prepare(batch, plan, self.cfg, device, self.slots, enc_ratios, self.spare)
                           if key.phase != "decode" else None)
+        if per_row > 1:
+            self._verify = Verify.before(self, batch, plan)
         if key.phase == "decode":
             self.layout = None
             if key.bucket:
-                buf = self.fixed.get(key.bucket)
-                vbuf = self.valid_fixed.get(key.bucket)
+                tokens = key.bucket * per_row
+                buf = self.fixed.get(tokens)
+                vbuf = self.valid_fixed.get(tokens)
                 if buf is None or vbuf is None:
-                    buf = self.fixed[key.bucket] = torch.zeros(key.bucket, dtype=torch.int64, device=device)
-                    vbuf = self.valid_fixed[key.bucket] = torch.zeros(key.bucket, dtype=torch.bool, device=device)
-                    self.valid_count.pop(key.bucket, None)
+                    buf = self.fixed[tokens] = torch.zeros(tokens, dtype=torch.int64, device=device)
+                    vbuf = self.valid_fixed[tokens] = torch.zeros(tokens, dtype=torch.bool, device=device)
+                    self.valid_count.pop(tokens, None)
                     self.generation += 1
                 n_r = len(rows)
                 if device.type == "cuda":
-                    pin_ring = self.fixed_pin.get(key.bucket)
+                    pin_ring = self.fixed_pin.get(tokens)
                     if pin_ring is None:
-                        pin_ring = self.fixed_pin[key.bucket] = torch.empty(
-                            (8, key.bucket), dtype=torch.int64, pin_memory=True)
+                        pin_ring = self.fixed_pin[tokens] = torch.empty((8, tokens), dtype=torch.int64, pin_memory=True)
                     pin_slot = pin_ring[self._pin_turn & 7]
                     self._pin_turn += 1
-                    padded_rows = rows if n_r == key.bucket else [*rows, *([0] * (key.bucket - n_r))]
+                    padded_rows = rows if n_r == tokens else [*rows, *([0] * (tokens - n_r))]
                     pin_slot.copy_(torch.tensor(padded_rows, dtype=torch.int64))
                     buf.copy_(pin_slot, non_blocking=True)
                 else:
                     buf[:n_r].copy_(on_device(torch.tensor(rows, dtype=torch.int64), device))
-                    if n_r < key.bucket:
+                    if n_r < tokens:
                         buf[n_r:].zero_()
-                if self.valid_count.get(key.bucket) != n_r:
+                if self.valid_count.get(tokens) != n_r:
                     vbuf[:n_r].fill_(True)
-                    if n_r < key.bucket:
+                    if n_r < tokens:
                         vbuf[n_r:].fill_(False)
-                    self.valid_count[key.bucket] = n_r
+                    self.valid_count[tokens] = n_r
                 given = buf
                 self.decode_valid = vbuf
             else:
@@ -764,8 +721,8 @@ class Layers:
         else:
             self._prepare_laid_out(plan, has_yoco)
 
-    def _prepare_laid_out(self, plan: BatchPlan, has_yoco: bool, verify: bool = False) -> None:
-        """A step laid out on the host: prefill chunks, decoding rows among them, a verify step's rows."""
+    def _prepare_laid_out(self, plan: BatchPlan, has_yoco: bool) -> None:
+        """A step laid out on the host: prefill chunks, and decoding rows among them."""
         device = self.batch_tables["req_to_token"].device
         rows = [int(r) + 1 for r in plan.rows.values()]
         counts = [int(n) for n in plan.num_tokens.values()]
@@ -777,8 +734,7 @@ class Layers:
         self.decode_rows = None
         self.decode_valid = None
         # In a mixed step, a row that goes on from the token it sampled is decoding.
-        decoding = [bool(f) and n == 1 and not verify
-                    for f, n in zip(plan.from_previous.values(), counts, strict=True)]
+        decoding = [bool(f) and n == 1 for f, n in zip(plan.from_previous.values(), counts, strict=True)]
         self.layout = self.lay_out(rows, counts, starts, decoding, device)
         if has_yoco:
             lengths = [int(n) for n in plan.prompt_lengths.values()]
@@ -789,22 +745,20 @@ class Layers:
                                          compact=self.yoco_mode == "compact")
 
     def commit(self, steps: torch.Tensor, track_steps: torch.Tensor) -> None:
-        """``CommitBackend``: after a verify step, each row's slot states as after the last token it
-        accepted (``steps``: its index), and where ``track_steps`` asks, the states after that token
-        copied into the row's ``StateTrack`` slot first (the prefix cache's checkpoint)."""
+        """``CommitBackend``: after a verify step, where ``track_steps`` asks, a row's slot states copied
+        into its ``StateTrack`` slot (the prefix cache's checkpoint). The rows' own states need nothing:
+        the rings hold every position by itself (``dsv4.slot_spare``)."""
         v, self._verify = self._verify, None
         if v is None:
             return
-        last, track = [int(s) for s in steps.tolist()], [int(s) for s in track_steps.tolist()]
-        for i, (row, start) in enumerate(zip(v.rows, v.starts, strict=True)):
-            if track[i] >= 0:
-                dst = v.tracks.get(row)
-                if dst is None:
-                    raise RuntimeError(f"row {row} tracks a checkpoint in a verify step but has no StateTrack slot")
-                self._copy_slot(v.slots[i], dst)
-                v.rewind(self, i, dst, start + track[i])
-            if last[i] < v.tokens - 1:
-                v.rewind(self, i, v.slots[i], start + last[i])
+        for i, step in enumerate(track_steps.tolist()):
+            if int(step) < 0:
+                continue
+            dst = v.tracks.get(v.rows[i])
+            if dst is None:
+                raise RuntimeError(f"row {v.rows[i]} tracks a checkpoint in a verify step but has no StateTrack slot")
+            # The rings by position: the entries past the checkpoint are never read before written again.
+            self._copy_slot(v.slots[i], dst)
 
     def _copy_slot(self, src: int, dst: int) -> None:
         for layer in range(self.cfg.num_hidden_layers):
@@ -833,7 +787,7 @@ class Layers:
         took over a second (2026-11-16, SM100), longer than the step's forward. Nothing is read back from
         the device, sizes included (``torch.nonzero``): that would wait for the work queued there, with
         ``sched.overlap`` for the step still running."""
-        cfg, w = self.cfg, self.cfg.sliding_window
+        cfg, w, ring = self.cfg, self.cfg.sliding_window, self.ring
         total = sum(counts)
 
         def put(values: Sequence[Any] | torch.Tensor, dtype: torch.dtype = torch.int64) -> torch.Tensor:
@@ -850,15 +804,15 @@ class Layers:
         # The rings of the rows with earlier visible tokens are loaded whole, one after the other.
         earlier = [i for i, p in enumerate(starts) if p > 0 and (lower is None or decoding[i] or lower[i] < p)]
         ring_base_host = torch.zeros(len(rows), dtype=torch.int64)
-        ring_base_host[earlier] = torch.arange(len(earlier), dtype=torch.int64) * w
-        ring_total = len(earlier) * w
+        ring_base_host[earlier] = torch.arange(len(earlier), dtype=torch.int64) * ring  # a ring loaded whole
+        ring_total = len(earlier) * ring
 
         lower_host = torch.tensor(lower, dtype=torch.int64) if lower is not None else torch.zeros_like(p0_host)
         row_pack = put(torch.stack([rows_host, n_host, p0_host, base_host, kept_host, kept_base_host, ring_base_host,
                                     torch.tensor(decoding, dtype=torch.int64), lower_host]))
         rows_dev, n, p0, base, kept, kept_base, ring_base = row_pack[:7].unbind()
         seq_arange = torch.arange(len(rows), device=device)
-        if device.type == "cuda" and total and w == 128 and self.deepinfer_index.get(self.table, False):
+        if device.type == "cuda" and total and w == 128 and not self.spare and self.deepinfer_index.get(self.table, False):
             from kernels.ds1017_triton import prefill_window_meta
 
             meta, window_index, keep = prefill_window_meta(row_pack, total, max(counts), kept_total, ring_total, w)
@@ -885,7 +839,7 @@ class Layers:
             keep = ((base + n - kept - kept_base)[kept_seq] + torch.arange(kept_total, device=device))
             window_index = torch.where(
                 valid,
-                torch.where(in_chunk, ring_total + chunk32, ring_base.to(torch.int32)[tok_seq][:, None] + keys32 % w),
+                torch.where(in_chunk, ring_total + chunk32, ring_base.to(torch.int32)[tok_seq][:, None] + keys32 % ring),
                 -1,
             ).to(torch.int32)
         slot_table = self.batch_tables[f"slots.{SLOT_KIND}"]
@@ -893,7 +847,7 @@ class Layers:
             ring_pair = put(torch.stack([rows_host[earlier], ring_base_host[earlier]]))
             ring_rows, ring_bases = ring_pair[0], ring_pair[1]
             ring_segments = torch.stack([slot_table[ring_rows].long(), torch.zeros_like(ring_rows),
-                                         torch.full_like(ring_rows, w), ring_bases], dim=1).int()
+                                         torch.full_like(ring_rows, ring), ring_bases], dim=1).int()
         else:
             ring_segments = torch.empty((0, 4), dtype=torch.int32, device=device)
 
@@ -1034,10 +988,10 @@ class Layers:
                 keep_slice: torch.Tensor | slice = slice(self.yoco_keep - win, self.yoco_keep)
                 step["keep_idx"] = keep_slice
                 step["keep_ring_slot32"] = (
-                    step["slot32"][keep_slice] * win + step["pos32"][keep_slice] % win).contiguous()
+                    step["slot32"][keep_slice] * self.ring + step["pos32"][keep_slice] % self.ring).contiguous()
             else:
                 step["keep_idx"] = keep
-                step["keep_ring_slot32"] = (step["slot32"][keep] * win + step["pos32"][keep] % win).contiguous()
+                step["keep_ring_slot32"] = (step["slot32"][keep] * self.ring + step["pos32"][keep] % self.ring).contiguous()
             c_total = len(rows) * self.yoco_keep
             if (
                 self.yoco_paged_consumer
@@ -1070,7 +1024,7 @@ class Layers:
             lower = torch.repeat_interleave(lower, on_device(torch.tensor(replay.counts), y.device),
                                            output_size=sum(replay.counts))
             positions = step["pos"][keep]
-            destinations = step["slot"][keep] * win + positions % win
+            destinations = step["slot"][keep] * self.ring + positions % self.ring
             step["keep_idx"] = keep
             step["keep_ring_slot32"] = torch.where(positions >= lower[keep], destinations, -1).int().contiguous()
         self._full_kv_stored = True
@@ -1140,12 +1094,13 @@ class Layers:
         slot_table = tables[f"slots.{SLOT_KIND}"]
         rows = self.layout.rows if self.layout is not None else self.decode_rows
         assert rows is not None
-        win = self.cfg.sliding_window
+        win, ring = self.cfg.sliding_window, self.ring
         if (
             self.layout is None
             and positions.device.type == "cuda"
             and self.mega_decode_attn.get(self.table, False)
             and win == 128
+            and not self.spare
             and (not self.cfg.engram_layer_ids or self.cfg.engram_max_ngram_size == 4)
             and set(self.cfg.compress_ratios[:self.cfg.num_hidden_layers]) <= {0, 1, 2}
         ):
@@ -1215,16 +1170,16 @@ class Layers:
             "tok_slot32": tok_slot32,
         }
         if self.layout is None:
-            self.step["ring_slot32"] = (slot32 * win + pos32 % win).contiguous()
+            self.step["ring_slot32"] = (slot32 * ring + pos32 % ring).contiguous()
             if self.mega_decode_attn.get(self.table, False) and win % 128 == 0:
                 at32 = pos32[:, None] - self.constant("arange.win32", positions.device)
                 neg1 = self.constant("scalar.neg1_i32", positions.device)
                 self.step["window"] = torch.where(
-                    at32 >= 0, slot32[:, None] * win + at32.clamp_min(0) % win, neg1).contiguous()
+                    at32 >= 0, slot32[:, None] * ring + at32.clamp_min(0) % ring, neg1).contiguous()
                 self.step["window_cnt"] = (pos32 + 1).clamp(0, win).contiguous()
             else:
                 at = positions[:, None] - win + 1 + self.constant("arange.win", positions.device)
-                self.step["window"] = torch.where(at >= 0, slot[:, None] * win + at % win, -1)
+                self.step["window"] = torch.where(at >= 0, slot[:, None] * ring + at % ring, -1)
                 self.step["window_cnt"] = None
             page = self.kv.page_size
             max_cols = tables["req_to_token"].shape[1]
@@ -1236,7 +1191,7 @@ class Layers:
             ).to(torch.int32).contiguous()
         else:
             lay = self.layout
-            run_keep_ring32 = (slot[lay.keep] * win + positions[lay.keep] % win).to(torch.int32)
+            run_keep_ring32 = (slot[lay.keep] * ring + positions[lay.keep] % ring).to(torch.int32)
             keep_idx: torch.Tensor | slice = lay.keep
             if self._snapshot is not None:
                 snap = self._snapshot
@@ -1280,15 +1235,15 @@ class Layers:
         pad = self.constant("token_map", device)[cfg.engram_pad_token_id]
         tail = self.slots.bind(self.engram_first).buffers()["tail"]
         ng = cfg.engram_max_ngram_size
-        if self.layout is None:  # one token per row: every look-back is in the tail
+        if self.tail_ring:
+            tokens = self._ring_ngrams(compressed, pad, positions, slot, tail)
+        elif self.layout is None:  # one token per row: every look-back is in the tail
             tokens = torch.cat([compressed[:, None], tail[slot]], dim=1)
             tokens = torch.where(positions[:, None] < self.constant("arange.ng", device), pad, tokens)
             tail[slot] = tokens[:, :ng - 1]  # the padding of a short sequence is never read back
         else:
             lay = self.layout
             assert isinstance(lay, Layout)
-            if self._verify is not None:
-                self._verify.compressed = compressed
             earlier = tail[slot[:, None], lay.ngram.clamp_max(ng - 2)]
             tokens = torch.where(lay.ngram_from == 0, compressed[lay.ngram.clamp_max(compressed.shape[0] - 1)],
                                  torch.where(lay.ngram_from == 1, earlier, pad))
@@ -1300,6 +1255,38 @@ class Layers:
                                          torch.where(lay.tail_from == 1, kept, pad))
         return self.k("ds.engram_hash@1")(tokens, self.constant("engram.multipliers", device),
                                           self.constant("engram.primes", device), self.constant("engram.offsets", device))
+
+    def _ring_ngrams(self, compressed: torch.Tensor, pad: torch.Tensor, positions: torch.Tensor, slot: torch.Tensor,
+                     tail: torch.Tensor) -> torch.Tensor:
+        """The n-grams with the look-back a ring by position (``tail_ring``): each token's id goes to its
+        position's entry first (of a row, its last ``tail_ring`` ones), then every token reads its
+        look-back there; a look-back before the sequence is the pad."""
+        ng, ring = self.cfg.engram_max_ngram_size, self.tail_ring
+        back = positions[:, None] - torch.arange(ng, device=positions.device)
+        lay = self.layout
+        if lay is not None and self._snapshot is not None and ng > 1:  # a checkpoint's look-back, before it
+            snap = self._snapshot
+            k = torch.arange(ng - 1, device=positions.device)
+            cut_back = snap.cuts[:, None] - 1 - k
+            ids = compressed[(snap.ends[:, None] - 1 - k).clamp_min(0)]
+            at = snap.slots[:, None], cut_back.clamp_min(0) % ring
+            # the chunk's own tokens before the checkpoint; earlier ones came with the copied slot
+            tail[at] = torch.where((k < snap.spans[:, None]) & (cut_back >= 0), ids, tail[at])
+        latest = torch.full((tail.shape[0],), -1, dtype=positions.dtype, device=positions.device)
+        latest = latest.scatter_reduce(0, slot, positions, "amax")
+        own = positions > latest[slot] - ring  # older ones would share an entry with a newer one
+        if lay is not None:
+            assert isinstance(lay, Layout)
+            # A chunk's own earlier tokens come from the chunk, what came before it from the ring: read
+            # before the chunk's ids go in (a long chunk wraps the ring).
+            earlier = tail[slot[:, None], back.clamp_min(0) % ring]
+            in_chunk = compressed[lay.ngram.clamp_max(compressed.shape[0] - 1)]
+            tail[slot[own], positions[own] % ring] = compressed[own]
+            return torch.where(lay.ngram_from == 0, in_chunk, torch.where(lay.ngram_from == 1, earlier, pad))
+        # A decode step's look-backs may be its own earlier tokens of the row: their ids go in first (a row's
+        # tokens and its look-backs span at most ``ngram + spare`` positions, the ring).
+        tail[slot[own], positions[own] % ring] = compressed[own]
+        return torch.where(back < 0, pad, tail[slot[:, None], back.clamp_min(0) % ring])
 
     def linear(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return self.k("ds.linear@1")(x, weight)
@@ -1444,7 +1431,8 @@ class Layers:
         if self.layout is None:
             # A decode step attends in the caches: the token's own record goes into the ring first,
             # then its window is the ring's records at the positions up to its own, oldest first.
-            store(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, ring.flatten(0, 1), step["ring_slot32"], "fp8", win)
+            store(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, ring.flatten(0, 1), step["ring_slot32"], "fp8",
+                  self.ring)
             latents = chosen = chosen_cnt = None
             if ratio:
                 latents, chosen = self._compressed(layer, x, iq, w)
@@ -1522,11 +1510,12 @@ class Layers:
             if src is None:
                 src = step["source_swa"] = torch.empty(lay.ring_total + tokens, dim, dtype=kv.dtype, device=kv.device)
             if lay.ring_total:
-                self.k("ds.load_values@1")(ring.flatten(0, 1), win, lay.ring_segments, lay.ring_total, "fp8",
+                self.k("ds.load_values@1")(ring.flatten(0, 1), self.ring, lay.ring_segments, lay.ring_total, "fp8",
                                            src[:lay.ring_total])
             kv_out = self.k("ds.transform@1")(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, "fp8",
                                               src[lay.ring_total:])
-            store(kv_out[keep_idx], None, eps, None, None, 0, ring.flatten(0, 1), step["keep_ring_slot32"], "fp8", win)
+            store(kv_out[keep_idx], None, eps, None, None, 0, ring.flatten(0, 1), step["keep_ring_slot32"], "fp8",
+                  self.ring)
             idx = step.get("win_idx32")
             if idx is None:
                 win_cols = lay.window_index.shape[1]
@@ -1559,11 +1548,12 @@ class Layers:
             else:
                 src = step["shared_source"]
             if lay.ring_total:
-                self.k("ds.load_values@1")(ring.flatten(0, 1), win, lay.ring_segments, lay.ring_total, "fp8",
+                self.k("ds.load_values@1")(ring.flatten(0, 1), self.ring, lay.ring_segments, lay.ring_total, "fp8",
                                            src[:lay.ring_total])
             kv_out = self.k("ds.transform@1")(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, "fp8",
                                               src[lay.ring_total:lay.ring_total + tokens])
-            store(kv_out[keep_idx], None, eps, None, None, 0, ring.flatten(0, 1), step["keep_ring_slot32"], "fp8", win)
+            store(kv_out[keep_idx], None, eps, None, None, 0, ring.flatten(0, 1), step["keep_ring_slot32"], "fp8",
+                  self.ring)
             if layer == idx_src:
                 prev_idx = self._prev_idx_src.get(layer)
                 if prev_idx is not None:
@@ -1690,8 +1680,6 @@ class Layers:
                         fc.to(torch.int32).contiguous(), dc.to(torch.int32).contiguous())
                 first_c, dest = comp_dest
             else:
-                if self._verify is not None:
-                    self._verify.pooled[layer] = (score, kv)
                 if self._snapshot is not None:
                     cs = self._snapshot.cstate.get(state.shape[1])
                     if cs is not None:

@@ -74,3 +74,36 @@ def with_graphs(w: Worker, sizes: list[int]) -> list[int]:
     plans.graphs = dict(sorted(graphs.items()))
     plans.deps = Dependencies([batch, *stores], [lambda: batch.binding], w.service("kernels.catalog@1"))
     return replays
+
+
+def with_verify_graphs(w: Worker, sizes: list[int], steps: int) -> list[int]:
+    """``with_graphs`` for speculation: a verify graph per bucket (``steps`` tokens a row), recorded by the
+    stand-in; the buckets replayed since."""
+    from core.plan.graph import VerifyGraphPlan
+
+    plans, model, batch = w.service("plan@1"), w.service("model@1"), w.service("worker.batch@1")
+    stores = list(model.stores.values())
+    batch.prepare(list(model.stores))
+    replays: list[int] = []
+    graphs: dict[int, VerifyGraphPlan] = {}
+
+    def undo() -> None:
+        for store in stores:
+            store.clear(store.scratch())
+
+    for size in sorted(sizes, reverse=True):
+        graph = VerifyGraphPlan(size, steps, torch.device("cpu"), plans.eager.backends)
+
+        def forward(graph: VerifyGraphPlan = graph) -> None:
+            assert graph.output is not None
+            with torch.inference_mode():
+                logits, hidden = model.forward_hidden(graph.inputs, graph.positions, graph.every)
+                graph.output[0].copy_(logits)
+                graph.output[1].copy_(hidden)
+
+        graph.capture(batch, model, stores, StandInRecorder(StandInGraph(forward, replays, size), undo))
+        graphs[size] = graph
+    replays.clear()
+    plans.verify_graphs = dict(sorted(graphs.items()))
+    plans.deps = Dependencies([batch, *stores], [lambda: batch.binding], w.service("kernels.catalog@1"))
+    return replays

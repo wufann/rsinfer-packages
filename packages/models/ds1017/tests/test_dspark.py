@@ -21,9 +21,11 @@ from core.contracts.records import AddedRow, BatchPlan, RowDelta, StateAssign, S
 from core.contracts.sampling import SamplingParams
 from models.ds1017_config import DSConfig
 from _ds1017_support import DSWorker, checkpoint, driver, tiny_config
+from _graphs_support import with_verify_graphs
 
 PROMPT = [5, 9, 17, 33, 2, 77, 100, 3, 8, 21, 60, 61, 62, 90, 91, 92, 93, 14, 15, 16, 101]
 BLOCK = 3
+SPARE = 4
 
 
 def dspark_config() -> dict[str, Any]:
@@ -42,7 +44,7 @@ def model(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict[str, Any], Pat
 @pytest.fixture
 def spec(model: tuple[dict[str, Any], Path]) -> Iterator[DSWorker]:
     w = DSWorker(model[0], **{"weights.path": str(model[1]), "spec.algorithm": "dspark",
-                              "spec.num_draft_tokens": BLOCK + 1})
+                              "spec.num_draft_tokens": BLOCK + 1, "dsv4.slot_spare": SPARE})
     try:
         yield w
     finally:
@@ -70,7 +72,11 @@ def test_draft_layers_load_with_dspark_only(model: tuple[dict[str, Any], Path], 
     assert held["mtp.0.ffn.experts.w13.weight"].shape[0] == 4 and "mtp.1.markov_head.head.weight" in held
     assert held["mtp.0.main_proj.weight"].shape == (64, 128)
     with pytest.raises(Exception, match="spec.num_draft_tokens = 3: DSpark verifies"):
-        DSWorker(model[0], **{"weights.path": str(model[1]), "spec.algorithm": "dspark", "spec.num_draft_tokens": 3})
+        DSWorker(model[0], **{"weights.path": str(model[1]), "spec.algorithm": "dspark", "spec.num_draft_tokens": 3,
+                              "dsv4.slot_spare": SPARE})
+    with pytest.raises(Exception, match="dsv4.slot_spare = 1: DSpark verifies 4 tokens a row"):
+        DSWorker(model[0], **{"weights.path": str(model[1]), "spec.algorithm": "dspark",
+                              "spec.num_draft_tokens": BLOCK + 1, "dsv4.slot_spare": 1})
 
 
 def plain_tokens(model: tuple[dict[str, Any], Path], count: int) -> list[int]:
@@ -84,8 +90,12 @@ def plain_tokens(model: tuple[dict[str, Any], Path], count: int) -> list[int]:
         w.close()
 
 
-def test_greedy_tokens_with_dspark_are_the_tokens_without_it(model: tuple[dict[str, Any], Path], spec: DSWorker) -> None:
+@pytest.mark.parametrize("graphs", [False, True])
+def test_greedy_tokens_with_dspark_are_the_tokens_without_it(model: tuple[dict[str, Any], Path], spec: DSWorker,
+                                                             graphs: bool) -> None:
+    """Eagerly, and with the verify steps replayed from a graph bucket (the stand-in recorder)."""
     want = plain_tokens(model, 14)
+    replays = with_verify_graphs(spec, [1, 2], BLOCK + 1) if graphs else []
     ex, page = spec.service("executor@1"), spec.service("state.kv.paged@1").page_size
     bufs = spec.service("worker.batch@1").binding.buffers()
     d = BLOCK + 1
@@ -120,3 +130,49 @@ def test_greedy_tokens_with_dspark_are_the_tokens_without_it(model: tuple[dict[s
         computed += len(out)
     assert got[:len(want)] == want
     assert whole, "the target's own tokens as drafts were not all accepted"
+    assert not graphs or (replays and set(replays) == {1})
+
+
+def test_spare_ring_entries_change_no_result(model: tuple[dict[str, Any], Path]) -> None:
+    """Every slot state a ring by position with spare entries (``dsv4.slot_spare``): prompts in one piece
+    and in chunks, rows side by side, decode steps, a prefix checkpoint restored into siblings, all as
+    without spare entries, bit for bit."""
+    from test_ds1017 import PROMPTS, generate, same
+
+    runs = {}
+    for spare in (0, SPARE):
+        w = DSWorker(model[0], **{"weights.path": str(model[1]), "dsv4.slot_spare": spare})
+        try:
+            runs[spare] = (generate(w, [0, 1, 2]), generate(w, [0, 1], chunk=5), siblings(w))
+        finally:
+            w.close()
+    (a_ids, a_logits), (a_chunk_ids, a_chunk), a_sib = runs[0]
+    (b_ids, b_logits), (b_chunk_ids, b_chunk), b_sib = runs[SPARE]
+    assert a_ids == b_ids and a_chunk_ids == b_chunk_ids
+    same(a_logits, b_logits, [0, 1, 2])
+    same(a_chunk, b_chunk, [0, 1])
+    assert a_sib[0] == b_sib[0]
+    for x, y in zip(a_sib[1], b_sib[1], strict=True):
+        assert torch.equal(x, y)
+    assert len(PROMPTS) == 3
+
+
+def siblings(w: DSWorker) -> tuple[list[int], list[torch.Tensor]]:
+    """A prompt checkpointed mid-window, overwritten, then restored into a child (``StateCopy``)."""
+    from core.contracts.records import StateCopy
+    from test_ds1017 import PROMPTS
+
+    d = driver(w)
+    prefix = PROMPTS[0][:12]
+    parent = d.add(0, prefix + [55, 54, 53, 52])
+    snapshot = d.next_slot
+    d.next_slot += 1
+    d.step({0: len(prefix)}, [StateCopy("swa.slots", "after", Column.of("i32", [parent.slot]),
+                                        Column.of("i32", [snapshot]))])
+    d.step({0: 4})
+    child = d.add(1, prefix + PROMPTS[1])
+    child.pages, child.computed = parent.pages[:len(prefix) // d.page_size], len(prefix)
+    restore = StateCopy("swa.slots", "before", Column.of("i32", [snapshot]), Column.of("i32", [child.slot]))
+    first = d.step({1: len(PROMPTS[1])}, [restore]).logits[0].clone()
+    logits = [first, *d.generate([1], 5)[1]]
+    return list(child.outputs), logits

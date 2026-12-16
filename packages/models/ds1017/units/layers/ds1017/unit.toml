@@ -21,6 +21,7 @@ accept_config = true
 "dsv4.backend" = { type = "str", default = "auto", binding = "startup", doc = "DS 1017's layer kernels: auto, or a backend of the kernel catalog, e.g. reference or tilelang" }
 "dsv4.prefill_backend" = { type = "str", default = "", binding = "startup", doc = "For prefill and mixed steps; empty: dsv4.backend" }
 "dsv4.decode_backend" = { type = "str", default = "", binding = "startup", doc = "For decode steps; empty: dsv4.backend" }
+"dsv4.slot_spare" = { type = "int", default = 0, binding = "startup", doc = "Spare entries of each request's slot rings (window, compressor groups, Engram look-back): a decode row may take this many tokens more a step (a speculative step's drafts), and a rejected one never needs undoing. 0: one token a row; DSpark needs its block size." }
 "dsv4.token_map_path" = { type = "str", default = "", binding = "startup", doc = "Directory of Engram's compressed token map (engram_token_map.json) or of the tokenizer.json it is built from; empty: model.path, else weights.path" }
 
 [reads]

@@ -155,7 +155,8 @@ class DeepseekV41ForCausalLM:
     """``model@1``."""
 
     def __init__(self, cfg: DSConfig, dtype: str, page_size: int, services: Mapping[str, Any],
-                 *, symmetric_engram: bool = False, graph_idle: bool = False, draft: bool = False) -> None:
+                 *, symmetric_engram: bool = False, graph_idle: bool = False, draft: bool = False,
+                 spare: int = 0) -> None:
         if dtype != "bf16":
             raise ValueError(f"model.dtype = {dtype!r}: DS 1017's activations are bf16 (its kernels quantize from it)")
         self.cfg, self._dtype = cfg, dtype
@@ -187,7 +188,10 @@ class DeepseekV41ForCausalLM:
         self.weights, self.holder = s["state.weights@1"], s["state.holder@1"]
         self.kv, self.slots = s["state.kv.paged@1"], s["state.swa.slots@1"]
         self.embedding, self.layers = s["layers.embedding@1"], s["layers.ds1017@1"]
-        self._assembly = Assembly(["layers.ds1017@1"] * cfg.num_hidden_layers, states(cfg, page_size),
+        if draft and spare < cfg.dspark_block_size:
+            raise ValueError(f"dsv4.slot_spare = {spare}: DSpark verifies {cfg.dspark_block_size + 1} tokens a row, "
+                             f"which needs at least {cfg.dspark_block_size} spare entries in each slot ring")
+        self._assembly = Assembly(["layers.ds1017@1"] * cfg.num_hidden_layers, states(cfg, page_size, spare),
                                   params(cfg, self.ranks, slots, draft))
         self._views: list[Any] = []
         self.hidden_at: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -579,7 +583,7 @@ class Unit:
         self.model = DeepseekV41ForCausalLM(cfg, config["model.dtype"], config["state.kv.page_size"],
                                             {name: ctx.use(name) for name in self.SERVICES}, symmetric_engram=symmetric,
                                             graph_idle=config["dsv4.graph_idle_experts"],
-                                            draft=config["spec.algorithm"] == "dspark")
+                                            draft=config["spec.algorithm"] == "dspark", spare=config["dsv4.slot_spare"])
         ctx.effect(lambda: self.model.close, label="model caches and layer hooks")
         ctx.register("state.weights@1", self.model.load_weights, label="load_weights")
         self.model.start()

@@ -13,7 +13,7 @@ services = ["state.weights@1", "state.holder@1", "state.kv.paged@1", "state.swa.
 
 [reads]
 config = ["model.path", "model.hf_config", "model.dtype", "state.kv.page_size", "weights.path", "dsv4.backend",
-          "spec.algorithm", "spec.num_draft_tokens"]
+          "spec.algorithm", "spec.num_draft_tokens", "dsv4.slot_spare"]
 
 [config]
 "dsv4.graph_idle_experts" = { type = "bool", default = false, binding = "startup", doc = "Replay graph-captured EP expert participation on ranks with no local rows." }

@@ -203,13 +203,18 @@ class DSConfig(msgspec.Struct, frozen=True):
                 raise ValueError(f"dspark_target_layer_ids {list(self.dspark_target_layer_ids)} must be backbone layers")
 
 
-def states(cfg: DSConfig, page_size: int) -> list[StateDecl]:
+def states(cfg: DSConfig, page_size: int, spare: int = 0) -> list[StateDecl]:
     """What each layer stores, as bytes in DeepInfer's KV cache formats (``formats``' records; its
     kernels read them): per KV source layer the compressed latents ``kv`` (FP4 records) and the
     indexer's keys ``ik`` (FP4, a page's values and then its scales), paged, ``page_size / ratio``
     of them a page; per layer a slot with the window's ring (FP8 records), for a source that
     compresses by more than one the group still filling (``cstate``), and at the first Engram layer
-    the last tokens an n-gram reaches back to (``tail``)."""
+    the last tokens an n-gram reaches back to (``tail``).
+
+    ``spare`` (``dsv4.slot_spare``): each of the three a ring of that many entries more, every entry at its
+    position modulo the ring (the tail too, then: ``ngram + spare`` entries). Tokens of a step then never
+    write over an entry another token of it reads, nor a speculative step's rejected tokens over one a later
+    step reads: a row may verify ``spare + 1`` tokens a step, and nothing is undone after it."""
     out: list[StateDecl] = []
     engram_first = min(cfg.engram_layer_ids) if cfg.engram_layer_ids else -1
     for layer in range(cfg.num_hidden_layers):
@@ -221,11 +226,11 @@ def states(cfg: DSConfig, page_size: int) -> list[StateDecl]:
             out.append(StateDecl(KV_KIND, layer, {"kv": ((per, latent), "u8"), "ik": ((per, key), "u8")},
                                  "request", tokens_per_item=page_size))
         slot: dict[str, tuple[tuple[int, ...], str]] = {
-            "ring": ((cfg.sliding_window, cfg.head_dim + cfg.head_dim // BLOCK), "u8")}
+            "ring": ((cfg.sliding_window + spare, cfg.head_dim + cfg.head_dim // BLOCK), "u8")}
         if source and ratio > 1:  # DeepInfer's ca_state: each member's score, then its KV
-            slot["cstate"] = ((ratio, 2, cfg.head_dim), "f32")
+            slot["cstate"] = ((ratio + spare, 2, cfg.head_dim), "f32")
         if layer == engram_first and cfg.engram_max_ngram_size > 1:
-            slot["tail"] = ((cfg.engram_max_ngram_size - 1,), "i64")
+            slot["tail"] = ((cfg.engram_max_ngram_size - 1 + (spare + 1 if spare else 0),), "i64")
         out.append(StateDecl(SLOT_KIND, layer, slot, "slot"))
     return out
 
