@@ -295,6 +295,12 @@ class Layers:
                 raise ValueError("bounded replay needs Engram layers before the decoder boundary")
             if config["alloc.radix_cache"] and config["alloc.prefix_replay_tokens"] < self.yoco_keep:
                 raise ValueError("bounded replay with the prefix cache requires alloc.prefix_replay_tokens >= dsv4.yoco_keep_tokens")
+        v4 = (config["dsv4.kv_layout"] if "dsv4.kv_layout" in config else "deepinfer") == "v4"
+        self.win_fmt, self.lat_fmt = ("v4", "v4") if v4 else ("fp8", "latent")
+        """The window's records' and the compressed latents' format (``dsv4.kv_layout``)."""
+        if v4 and self.yoco_mode != "off" and self.yoco_paged_consumer:
+            # its decoder layers attend in a prefill with the decode attention, which reads the other records
+            raise ValueError("dsv4.kv_layout = v4 with bounded replay needs dsv4.yoco_paged_consumer = false")
         self.spare = int(config["dsv4.slot_spare"]) if "dsv4.slot_spare" in config else 0
         self.ring = cfg.sliding_window + self.spare
         """Entries of a request's window ring: a position's record is at ``position % ring``."""
@@ -527,12 +533,13 @@ class Layers:
             norm_hd = torch.ones(hd, dtype=torch.bfloat16, device=device)
             x_hd = torch.zeros(n, hd, dtype=torch.bfloat16, device=device)
             rows_neg1 = torch.full((n,), -1, dtype=torch.int64, device=device)
-            ring_scratch = torch.zeros(win, hd + hd // formats.BLOCK, dtype=torch.uint8, device=device)
+            record = formats.V4_RECORD if self.win_fmt == "v4" else hd + hd // formats.BLOCK
+            ring_scratch = torch.zeros(win, record, dtype=torch.uint8, device=device)
             seg = torch.tensor([[0, 0, min(n, win), 0]], dtype=torch.int32, device=device)
-            self.kernels("prefill", "ds.transform@1")(x_hd, norm_hd, eps, cos_sin, pos, rd, "fp8")
-            self.kernels("prefill", "ds.store_cache@1")(x_hd, None, eps, None, None, 0, ring_scratch, rows_neg1, "fp8",
+            self.kernels("prefill", "ds.transform@1")(x_hd, norm_hd, eps, cos_sin, pos, rd, self.win_fmt)
+            self.kernels("prefill", "ds.store_cache@1")(x_hd, None, eps, None, None, 0, ring_scratch, rows_neg1, self.win_fmt,
                                                         win, False)
-            self.kernels("prefill", "ds.load_values@1")(ring_scratch, win, seg, min(n, win), "fp8")
+            self.kernels("prefill", "ds.load_values@1")(ring_scratch, win, seg, min(n, win), self.win_fmt)
             q = torch.zeros(n, cfg.num_attention_heads, hd, dtype=torch.bfloat16, device=device)
             src = torch.zeros(16, hd, dtype=torch.bfloat16, device=device)
             idx = torch.zeros(n, 8, dtype=torch.int64, device=device)
@@ -555,14 +562,15 @@ class Layers:
                 x_ik = torch.full((n, idim), 0.01, dtype=torch.bfloat16, device=device)
                 for ratio in ratios:
                     entries = page // ratio
-                    kv_s = torch.zeros(entries, hd // 2 + hd // formats.LATENT_BLOCK, dtype=torch.uint8, device=device)
+                    latent = formats.V4_RECORD if self.lat_fmt == "v4" else hd // 2 + hd // formats.LATENT_BLOCK
+                    kv_s = torch.zeros(entries, latent, dtype=torch.uint8, device=device)
                     ik_s = torch.zeros(entries, idim // 2 + idim // formats.BLOCK, dtype=torch.uint8, device=device)
                     seg_r = torch.tensor([[0, 0, min(n, entries), 0]], dtype=torch.int32, device=device)
                     self.kernels("prefill", "ds.store_cache@1")(x_hd, norm_hd, eps, cos_sin, pos, rd, kv_s, rows_neg1,
-                                                                "latent", entries, True)
+                                                                self.lat_fmt, entries, True)
                     self.kernels("prefill", "ds.store_cache@1")(x_ik, norm_ik, eps, cos_sin, pos, rd, ik_s, rows_neg1,
                                                                 "key", entries, False)
-                    self.kernels("prefill", "ds.load_values@1")(kv_s, entries, seg_r, min(n, entries), "latent")
+                    self.kernels("prefill", "ds.load_values@1")(kv_s, entries, seg_r, min(n, entries), self.lat_fmt)
                     self.kernels("prefill", "ds.load_keys@1")(ik_s, entries, seg_r, min(n, entries), idim)
                     if ratio > 1:
                         c_score = torch.zeros(ratio, hd, dtype=torch.float32, device=device)
@@ -790,6 +798,8 @@ class Layers:
                 buf[dst] = buf[src]
 
     def set_yoco_paged_consumer(self, value: Any) -> None:
+        if value and self.win_fmt == "v4" and self.yoco_mode != "off":
+            raise ValueError("dsv4.yoco_paged_consumer with dsv4.kv_layout = v4: its decode attention reads the other records")
         self.yoco_paged_consumer = bool(value)
 
     def compacts_yoco_boundary(self, total_tokens: int) -> bool:
@@ -1478,7 +1488,7 @@ class Layers:
         if self.layout is None:
             # A decode step attends in the caches: the token's own record goes into the ring first,
             # then its window is the ring's records at the positions up to its own, oldest first.
-            store(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, ring.flatten(0, 1), step["ring_slot32"], "fp8",
+            store(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, ring.flatten(0, 1), step["ring_slot32"], self.win_fmt,
                   self.ring)
             latents = chosen = chosen_cnt = None
             if ratio:
@@ -1505,7 +1515,7 @@ class Layers:
             swa_flat = swa_fp8.flatten(0, 1)
             if lay.ring_total:
                 swa_flat[:lay.ring_total] = ring[step["swa_ring_slots"]].reshape(lay.ring_total, -1)
-            store(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, swa_flat, step["swa_self_slot32"], "fp8", win)
+            store(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, swa_flat, step["swa_self_slot32"], self.win_fmt, win)
             if step["keep_dst_safe"].numel():
                 ring.flatten(0, 1)[step["keep_dst_safe"]] = swa_flat[step["keep_swa_src"]]
             if layer == idx_src:
@@ -1557,11 +1567,11 @@ class Layers:
             if src is None:
                 src = step["source_swa"] = torch.empty(lay.ring_total + tokens, dim, dtype=kv.dtype, device=kv.device)
             if lay.ring_total:
-                self.k("ds.load_values@1")(ring.flatten(0, 1), self.ring, lay.ring_segments, lay.ring_total, "fp8",
+                self.k("ds.load_values@1")(ring.flatten(0, 1), self.ring, lay.ring_segments, lay.ring_total, self.win_fmt,
                                            src[:lay.ring_total])
-            kv_out = self.k("ds.transform@1")(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, "fp8",
+            kv_out = self.k("ds.transform@1")(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, self.win_fmt,
                                               src[lay.ring_total:])
-            store(kv_out[keep_idx], None, eps, None, None, 0, ring.flatten(0, 1), step["keep_ring_slot32"], "fp8",
+            store(kv_out[keep_idx], None, eps, None, None, 0, ring.flatten(0, 1), step["keep_ring_slot32"], self.win_fmt,
                   self.ring)
             idx = step.get("win_idx32")
             if idx is None:
@@ -1590,16 +1600,16 @@ class Layers:
                     del src
                     src = step["shared_source"] = torch.empty(shape, dtype=kv.dtype, device=kv.device)
                 if lat.total:
-                    self.k("ds.load_values@1")(pool["kv"], entries, lat.segments, lat.total, "latent",
+                    self.k("ds.load_values@1")(pool["kv"], entries, lat.segments, lat.total, self.lat_fmt,
                                                src[lay.ring_total + tokens:])
             else:
                 src = step["shared_source"]
             if lay.ring_total:
-                self.k("ds.load_values@1")(ring.flatten(0, 1), self.ring, lay.ring_segments, lay.ring_total, "fp8",
+                self.k("ds.load_values@1")(ring.flatten(0, 1), self.ring, lay.ring_segments, lay.ring_total, self.win_fmt,
                                            src[:lay.ring_total])
-            kv_out = self.k("ds.transform@1")(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, "fp8",
+            kv_out = self.k("ds.transform@1")(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, self.win_fmt,
                                               src[lay.ring_total:lay.ring_total + tokens])
-            store(kv_out[keep_idx], None, eps, None, None, 0, ring.flatten(0, 1), step["keep_ring_slot32"], "fp8",
+            store(kv_out[keep_idx], None, eps, None, None, 0, ring.flatten(0, 1), step["keep_ring_slot32"], self.win_fmt,
                   self.ring)
             if layer == idx_src:
                 prev_idx = self._prev_idx_src.get(layer)
@@ -1681,7 +1691,7 @@ class Layers:
         lat = self.layout.latents[ratio]
         if not lat.total:
             return pool["kv"].new_zeros(0, cfg.head_dim, dtype=x.dtype), chosen
-        return self.k("ds.load_values@1")(pool["kv"], entries, lat.segments, lat.total, "latent"), chosen
+        return self.k("ds.load_values@1")(pool["kv"], entries, lat.segments, lat.total, self.lat_fmt), chosen
 
     def _compress(self, layer: int, x: torch.Tensor, w: Weights, pool: Weights, entries: int,
                   *, fuse_index: bool = True) -> None:
@@ -1749,7 +1759,7 @@ class Layers:
         freqs = self.cos_sin(layer, pos.device)
         store = self.k("ds.store_cache@1")
         latent = store(pre, w["attn.compressor.norm.weight"], eps, freqs, first_c, rd, pool["kv"], dest,
-                       "latent", entries, True)
+                       self.lat_fmt, entries, True)
         store(linear(latent, w["attn.indexer.wk.weight"]), w["attn.indexer.k_norm.weight"], eps, freqs, first_c,
               rd, pool["ik"], dest, "key", entries)
 

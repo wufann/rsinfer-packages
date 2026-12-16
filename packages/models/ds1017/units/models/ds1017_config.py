@@ -14,7 +14,7 @@ from typing import Any
 import msgspec
 
 from core.contracts.state import StateDecl
-from kernels.ds1017_formats import BLOCK, LATENT_BLOCK
+from kernels.ds1017_formats import BLOCK, LATENT_BLOCK, V4_RECORD
 
 KV_KIND, SLOT_KIND = "kv.paged", "swa.slots"
 
@@ -227,7 +227,7 @@ class DSConfig(msgspec.Struct, frozen=True):
                 raise ValueError(f"dspark_target_layer_ids {list(self.dspark_target_layer_ids)} must be backbone layers")
 
 
-def states(cfg: DSConfig, page_size: int, spare: int = 0) -> list[StateDecl]:
+def states(cfg: DSConfig, page_size: int, spare: int = 0, kv_layout: str = "deepinfer") -> list[StateDecl]:
     """What each layer stores, as bytes in DeepInfer's KV cache formats (``formats``' records; its
     kernels read them): per KV source layer the compressed latents ``kv`` (FP4 records) and the
     indexer's keys ``ik`` (FP4, a page's values and then its scales), paged, ``page_size / ratio``
@@ -238,19 +238,25 @@ def states(cfg: DSConfig, page_size: int, spare: int = 0) -> list[StateDecl]:
     ``spare`` (``dsv4.slot_spare``): each of the three a ring of that many entries more, every entry at its
     position modulo the ring (the tail too, then: ``ngram + spare`` entries). Tokens of a step then never
     write over an entry another token of it reads, nor a speculative step's rejected tokens over one a later
-    step reads: a row may verify ``spare + 1`` tokens a step, and nothing is undone after it."""
+    step reads: a row may verify ``spare + 1`` tokens a step, and nothing is undone after it.
+
+    ``kv_layout`` (``dsv4.kv_layout``) ``v4``: the window's records and the compressed latents in SGLang's
+    V4 record (``formats.pack_v4``, 584 B), as the AMD monokernel reads them; the index keys stay."""
+    if kv_layout not in ("deepinfer", "v4"):
+        raise ValueError(f"dsv4.kv_layout = {kv_layout!r}: deepinfer or v4")
+    v4 = kv_layout == "v4"
     out: list[StateDecl] = []
     engram_first = min(cfg.engram_layer_ids) if cfg.engram_layer_ids else -1
     for layer in range(cfg.num_hidden_layers):
         ratio, source = cfg.ratio(layer), layer in cfg.kv_source_layer_ids
         if source:
-            latent = cfg.head_dim // 2 + cfg.head_dim // LATENT_BLOCK
+            latent = V4_RECORD if v4 else cfg.head_dim // 2 + cfg.head_dim // LATENT_BLOCK
             key = cfg.index_head_dim // 2 + cfg.index_head_dim // BLOCK
             per = page_size // ratio  # DeepInfer's block_size // ratio
             out.append(StateDecl(KV_KIND, layer, {"kv": ((per, latent), "u8"), "ik": ((per, key), "u8")},
                                  "request", tokens_per_item=page_size))
         slot: dict[str, tuple[tuple[int, ...], str]] = {
-            "ring": ((cfg.sliding_window + spare, cfg.head_dim + cfg.head_dim // BLOCK), "u8")}
+            "ring": ((cfg.sliding_window + spare, V4_RECORD if v4 else cfg.head_dim + cfg.head_dim // BLOCK), "u8")}
         if source and ratio > 1:  # DeepInfer's ca_state: each member's score, then its KV
             slot["cstate"] = ((ratio + spare, 2, cfg.head_dim), "f32")
         if layer == engram_first and cfg.engram_max_ngram_size > 1:

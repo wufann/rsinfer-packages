@@ -47,6 +47,9 @@ def add_arguments(group: argparse._ArgumentGroup) -> None:
     group.add_argument("--tp", type=int, default=1, help="dsv4.tp: tensor parallel over every rank (--gpus), one "
                        "scheduling domain; each rank holds its share of the heads and of every expert (default 1: "
                        "data parallel ranks, experts split among them)")
+    group.add_argument("--kv-layout", default="deepinfer", choices=("deepinfer", "v4"),
+                       help="dsv4.kv_layout: the window's and compressed latents' records (v4: SGLang's fp8_ds_mla, which "
+                       "the AMD monokernel reads)")
     group.add_argument("--ds-backend", default="auto", help="dsv4.backend: the layers' kernels (auto, reference, "
                        "tilelang, deepinfer, aiter, flydsl)")
 
@@ -73,7 +76,8 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     model_cfg = DSConfig.from_hf(cfg)
     # DSpark's verify steps take a block and the token before it a row: the slot rings get that many more entries.
     spare = SLOT_SPARE if str(getattr(args, "speculative_algorithm", "") or "").lower() == "dspark" else 0
-    decls = states(model_cfg, args.page_size, spare)
+    layout = getattr(args, "kv_layout", "deepinfer")
+    decls = states(model_cfg, args.page_size, spare, layout)
     clip = getattr(args, "yoco_clip", 0)
     mask = getattr(args, "yoco_mask", False)
     if clip < 0 or (mask and not clip):
@@ -109,7 +113,8 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     bos = settings.is_file() and bool(json.loads(settings.read_text()).get("bos_token"))
     return {"alloc.states": msgspec.json.decode(msgspec.json.encode(decls)), "model.dtype": "bf16",
             "dsv4.backend": args.ds_backend, "state.swa.cuda_copy": args.ds_backend == "deepinfer",
-            "dsv4.slot_spare": spare, "dsv4.tp": tp, **({"sched.domains": 1} if tp > 1 else {}),
+            "dsv4.slot_spare": spare, "dsv4.tp": tp, "dsv4.kv_layout": layout,
+            **({"dsv4.yoco_paged_consumer": False} if layout == "v4" else {}), **({"sched.domains": 1} if tp > 1 else {}),
             "frontend.add_bos": bos, **comm,
             "dsv4.yoco_mode": ("mask" if mask else "compact") if clip else "off",
             "dsv4.yoco_keep_tokens": clip or 140, "alloc.prefix_replay_tokens": max(clip, 1),

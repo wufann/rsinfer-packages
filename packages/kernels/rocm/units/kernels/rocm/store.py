@@ -29,7 +29,7 @@ from triton.language.extra import libdevice
 
 from kernels import ds1017_compose as compose
 
-FORMATS = ("fp8", "latent", "key")
+FORMATS = ("fp8", "latent", "key", "v4")
 """The record formats (``compose``'s ``fmt``); the kernel takes one's index."""
 
 
@@ -61,7 +61,7 @@ def _quant(v, BLOCK: tl.constexpr, FMT: tl.constexpr):
     """One quantization of ``v`` ``[groups, BLOCK]`` fp32 as the record's format: its values (fp32)
     and its scales ``[groups]`` (fp32)."""
     amax = tl.max(tl.abs(v), axis=1)
-    if FMT == 0:
+    if FMT == 0 or FMT == 3:
         scale = _pow2_ceil(tl.maximum(amax, 1e-4) * (1.0 / 448.0))
         q = tl.clamp(v / scale[:, None], -448.0, 448.0).to(tl.float8e4nv).to(tl.float32)
     elif FMT == 1:
@@ -111,7 +111,7 @@ def _store_kernel(x_ptr, norm_ptr, cos_sin_ptr, pos_ptr, cache_ptr, rows_ptr, no
         v = tl.join(new_re, new_im).reshape(D)
         if ROUND:
             v = v.to(tl.bfloat16).to(tl.float32)
-    BLOCK: tl.constexpr = 16 if FMT == 1 else 32
+    BLOCK: tl.constexpr = 16 if FMT == 1 else 64 if FMT == 3 else 32
     blocks = v.reshape(D // BLOCK, BLOCK)
     q, scale = _quant(blocks, BLOCK, FMT)
     values = q * scale[:, None]  # what the record holds, as values; the record is built from them
@@ -119,7 +119,19 @@ def _store_kernel(x_ptr, norm_ptr, cos_sin_ptr, pos_ptr, cache_ptr, rows_ptr, no
     row = tl.maximum(tl.load(rows_ptr + t).to(tl.int64), 0)
     groups = tl.arange(0, D // BLOCK)
     half = tl.arange(0, D // 2)
-    if FMT == 0:
+    if FMT == 3:  # the last 64 values (the rotary ones) as bf16 after the 448 e4m3 ones, then the scales
+        base = cache_ptr + row * stride_cache
+        nope = d < D - 64
+        tl.store(base + d, q.reshape(D).to(tl.float8e4nv).to(tl.uint8, bitcast=True), mask=nope)
+        rope = v.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+        lo = (rope & 0xFF).to(tl.uint8)
+        hi = (rope >> 8).to(tl.uint8)
+        at = D - 64 + 2 * (d - (D - 64))
+        tl.store(base + at, lo, mask=~nope)
+        tl.store(base + at + 1, hi, mask=~nope)
+        exponent = (scale.to(tl.int32, bitcast=True) >> 23) & 0xFF
+        tl.store(base + D - 64 + 128 + groups, tl.where(groups < D // BLOCK - 1, exponent, 0).to(tl.uint8))
+    elif FMT == 0:
         base = cache_ptr + row * stride_cache
         tl.store(base + d, q.reshape(D).to(tl.float8e4nv).to(tl.uint8, bitcast=True))
         exponent = (scale.to(tl.int32, bitcast=True) >> 23) & 0xFF
@@ -193,14 +205,25 @@ def _e8m0(b):
 
 
 @triton.jit
-def _load_kernel(cache_ptr, src_ptr, dst_ptr, out_ptr, stride_c, stride_o, D: tl.constexpr, LATENT: tl.constexpr):
+def _load_kernel(cache_ptr, src_ptr, dst_ptr, out_ptr, stride_c, stride_o, D: tl.constexpr, LATENT: tl.constexpr,
+                 V4: tl.constexpr = False):
     """One program a listed record: its values as ``formats.unpack_kv`` / ``unpack_latent`` give them
     (each byte's or nibble's value times its block's scale, fp32), rounded to bf16 into the output
     row the record goes to."""
     r = tl.program_id(0)
     row = cache_ptr + tl.load(src_ptr + r).to(tl.int64) * stride_c
     cols = tl.arange(0, D)
-    if LATENT:  # D / 2 bytes of e2m1 pairs (the low nibble first), then an e4m3 scale per 16 values
+    if V4:  # 448 e4m3 bytes, 64 bf16 (the rotary values), then a ue8m0 scale per 64 of the first 448
+        nope = cols < D - 64
+        v = _e4m3(tl.load(row + cols, mask=nope, other=0).to(tl.int32))
+        s = _e8m0(tl.load(row + D - 64 + 128 + cols // 64, mask=nope, other=127).to(tl.int32))
+        at = D - 64 + 2 * (cols - (D - 64))
+        lo = tl.load(row + at, mask=~nope, other=0).to(tl.uint16)
+        hi = tl.load(row + at + 1, mask=~nope, other=0).to(tl.uint16)
+        r = (lo | (hi << 8)).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        v = tl.where(nope, v, r)
+        s = tl.where(nope, s, 1.0)
+    elif LATENT:  # D / 2 bytes of e2m1 pairs (the low nibble first), then an e4m3 scale per 16 values
         b = tl.load(row + cols // 2).to(tl.int32)
         v = _e2m1(tl.where(cols % 2 == 0, b & 0xF, (b >> 4) & 0xF))
         s = _e4m3(tl.load(row + D // 2 + cols // 16).to(tl.int32))
@@ -215,10 +238,10 @@ def load_values(cache: torch.Tensor, entries: int, segments: torch.Tensor, total
     """``ds.load_values@1`` (``compose.load_values``): the rows ``compose.expand`` lists, each record
     read where the cache holds it and its values written where they go, in one kernel; the same
     values. Other layouts than rows of bytes: ``compose``'s torch calls."""
-    latent = fmt == "latent"
+    latent, v4 = fmt == "latent", fmt == "v4"
     record = cache.shape[-1]
-    dim = record * 16 // 9 if latent else record * 32 // 33
-    if (fmt not in ("fp8", "latent") or total == 0 or cache.dim() != 2 or cache.dtype != torch.uint8
+    dim = 512 if v4 else record * 16 // 9 if latent else record * 32 // 33
+    if (fmt not in ("fp8", "latent", "v4") or total == 0 or cache.dim() != 2 or cache.dtype != torch.uint8
             or cache.stride(-1) != 1 or dim & (dim - 1) or (out is not None and out.stride(-1) != 1)):
         return compose.load_values(cache, entries, segments, total, fmt, out)
     if out is None:
@@ -226,5 +249,6 @@ def load_values(cache: torch.Tensor, entries: int, segments: torch.Tensor, total
     else:
         out.zero_()
     src, dst = compose.expand(segments, entries, total)
-    _load_kernel[(total,)](cache, src, dst, out, cache.stride(0), out.stride(0), D=dim, LATENT=latent, num_warps=2)
+    _load_kernel[(total,)](cache, src, dst, out, cache.stride(0), out.stride(0), D=dim, LATENT=latent, V4=v4,
+                           num_warps=2)
     return out

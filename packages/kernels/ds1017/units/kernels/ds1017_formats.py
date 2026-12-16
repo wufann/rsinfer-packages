@@ -377,6 +377,50 @@ def unpack_latent(records: torch.Tensor) -> torch.Tensor:
     return values * scales.repeat_interleave(LATENT_BLOCK, -1)
 
 
+V4_NOPE, V4_ROPE, V4_BLOCK = 448, 64, 64
+V4_DATA = V4_NOPE + 2 * V4_ROPE
+V4_RECORD = V4_DATA + 8
+"""SGLang's DeepSeek-V4 KV record (``SGLANG_DSV4_KV_LAYOUT=v4``, fp8_ds_mla; the AMD monokernel's): the
+first 448 values in e4m3 with one power-of-two scale per 64, the 64 rotary ones in bf16, then the 7
+scales' exponent bytes and one of padding, 584 B. As a record a page (sgl-amd-mono's ``swa_block`` 1), a
+record's bytes are contiguous; SGLang's pages of many put every record's data first and their scales after."""
+
+
+def pack_v4(values: torch.Tensor) -> torch.Tensor:
+    """KV ``[..., 512]`` to ``V4_RECORD`` records (``dsv4.kv_layout = v4``), for the window and the compressed
+    latents alike: the scale of a block of 64 is ``2 ** ceil(log2(amax / 448))`` of its largest value
+    (at least 1e-4), as K1 of sgl-amd-mono and SGLang's V4 store set it. Of values ``fake_quant_v4``
+    gave, the record holds exactly those values."""
+    v = values.float()
+    blocks = v[..., :V4_NOPE].unflatten(-1, (-1, V4_BLOCK))
+    scale = round_scale(blocks.abs().amax(-1, keepdim=True).clamp_min(1e-4), 1 / FP8_MAX)
+    data = _fp8_bytes(to_fp8(blocks / scale).flatten(-2))
+    rope = v[..., V4_NOPE:].to(torch.bfloat16).contiguous().view(torch.uint8)
+    codes = ((scale.squeeze(-1).view(torch.int32) >> 23) & 0xFF).to(torch.uint8)
+    return torch.cat([data, rope, codes, torch.zeros_like(codes[..., :1])], dim=-1)
+
+
+def unpack_v4(records: torch.Tensor) -> torch.Tensor:
+    """``pack_v4``'s records back to fp32 ``[..., 512]``."""
+    nope = _table("fp8", records.device)[records[..., :V4_NOPE].to(torch.int32)]
+    scales = _table("e8m0", records.device)[records[..., V4_DATA:V4_DATA + V4_NOPE // V4_BLOCK].to(torch.int32)]
+    rope = records[..., V4_NOPE:V4_DATA].contiguous().view(torch.bfloat16).float()
+    return torch.cat([nope * scales.repeat_interleave(V4_BLOCK, -1), rope], dim=-1)
+
+
+def fake_quant_v4(values: torch.Tensor) -> torch.Tensor:
+    """The values a ``pack_v4`` record holds of ``values``, in their dtype."""
+    return unpack_v4(pack_v4(values)).to(values.dtype)
+
+
+def unpack_record(records: torch.Tensor) -> torch.Tensor:
+    """A window KV record or a compressed latent's of either layout, by its size: ``unpack_v4``,
+    ``unpack_kv`` or ``unpack_latent``."""
+    if records.shape[-1] == V4_RECORD:
+        return unpack_v4(records)
+    return unpack_latent(records) if records.shape[-1] * 32 % 33 else unpack_kv(records)
+
+
 def key_sections(cache: torch.Tensor, page: int, dim: int) -> tuple[torch.Tensor, torch.Tensor]:
     """The indexer keys' cache ``[slots, dim / 2 + dim / 32]`` bytes as its pages hold it: the values
     ``[pages, page, dim / 2]`` and the scales ``[pages, page, dim / 32]`` of each page's keys (views).

@@ -29,7 +29,7 @@ units_root = "units"
 recipe = "recipe.py"
 
 [verify]
-pytest = ["tests/test_ds1017.py", "tests/test_dspark.py", "tests/test_tp.py"]
+pytest = ["tests/test_ds1017.py", "tests/test_dspark.py", "tests/test_tp.py", "tests/test_v4_layout.py"]
 
 [adapt]
 design = "DESIGN.md"

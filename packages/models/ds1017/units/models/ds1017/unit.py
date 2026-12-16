@@ -198,7 +198,7 @@ class DeepseekV41ForCausalLM:
 
     def __init__(self, cfg: DSConfig, dtype: str, page_size: int, services: Mapping[str, Any],
                  *, symmetric_engram: bool = False, graph_idle: bool = False, draft: bool = False,
-                 spare: int = 0, tp: int = 1, host_engram: bool = False) -> None:
+                 spare: int = 0, tp: int = 1, host_engram: bool = False, kv_layout: str = "deepinfer") -> None:
         if dtype != "bf16":
             raise ValueError(f"model.dtype = {dtype!r}: DS 1017's activations are bf16 (its kernels quantize from it)")
         self.cfg, self._dtype = cfg, dtype
@@ -240,7 +240,7 @@ class DeepseekV41ForCausalLM:
         if draft and spare < cfg.dspark_block_size:
             raise ValueError(f"dsv4.slot_spare = {spare}: DSpark verifies {cfg.dspark_block_size + 1} tokens a row, "
                              f"which needs at least {cfg.dspark_block_size} spare entries in each slot ring")
-        self._assembly = Assembly(["layers.ds1017@1"] * cfg.num_hidden_layers, states(cfg, page_size, spare),
+        self._assembly = Assembly(["layers.ds1017@1"] * cfg.num_hidden_layers, states(cfg, page_size, spare, kv_layout),
                                   params(cfg, self.ranks, slots, draft, tp, host_engram))
         self.group = s["comm.group@1"]
         self._views: list[Any] = []
@@ -657,7 +657,8 @@ class Unit:
                                             {name: ctx.use(name) for name in self.SERVICES}, symmetric_engram=symmetric,
                                             graph_idle=config["dsv4.graph_idle_experts"],
                                             draft=config["spec.algorithm"] == "dspark", spare=config["dsv4.slot_spare"],
-                                            tp=config["dsv4.tp"], host_engram=host)
+                                            tp=config["dsv4.tp"], host_engram=host,
+                                            kv_layout=config["dsv4.kv_layout"])
         ctx.effect(lambda: self.model.close, label="model caches and layer hooks")
         ctx.register("state.weights@1", self.model.load_weights, label="load_weights")
         self.model.start()

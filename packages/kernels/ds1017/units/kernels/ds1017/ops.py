@@ -60,7 +60,7 @@ import torch.nn.functional as F
 from kernels import ds1017_compose as compose
 from kernels import ds1017_ep as ep
 from kernels.ds1017_formats import (BLOCK, FP4_MAX, FP8_MAX, dequant_fp4, dequant_fp8, round_scale, to_fp4,
-                                    unpack_kv, unpack_latent, unpack_scales,
+                                    unpack_record, unpack_scales,
                                     to_fp8)
 
 MATMUL_BYTES = 64 << 20
@@ -204,10 +204,10 @@ def cached_keys(window: torch.Tensor, window_idx: torch.Tensor, latents: torch.T
                 latent_idx: torch.Tensor | None, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     """What ``cache_attn`` attends to, read out of the caches: every token's keys ``[tokens, keys, dim]``
     in ``dtype`` (its window's records, then its latents) and which of them are there."""
-    keys = unpack_kv(window.flatten(0, 1)[window_idx.clamp_min(0)])
+    keys = unpack_record(window.flatten(0, 1)[window_idx.clamp_min(0)])
     valid = window_idx >= 0
     if latents is not None and latent_idx is not None:
-        keys = torch.cat([keys, unpack_latent(latents.flatten(0, 1)[latent_idx.clamp_min(0)])], dim=1)
+        keys = torch.cat([keys, unpack_record(latents.flatten(0, 1)[latent_idx.clamp_min(0)])], dim=1)
         valid = torch.cat([valid, latent_idx >= 0], dim=1)
     return keys.to(dtype), valid
 

@@ -16,7 +16,8 @@ The caches (``kernels.ds1017_formats``):
   ``r`` is entry ``r % entries`` of page ``r // entries``. The window's ring of a request is one
   page of ``window`` entries; a source layer's latents and keys are ``page_size / ratio`` a page.
 - ``fmt`` names a record's format: ``"fp8"`` (a window KV), ``"latent"`` (a compressed latent),
-  ``"key"`` (an indexer key: a page holds its keys' values, then their scales).
+  ``"key"`` (an indexer key: a page holds its keys' values, then their scales), ``"v4"`` (SGLang's
+  V4 record, for the window and the latents both: ``dsv4.kv_layout = v4``, ``formats.pack_v4``).
 - ``rows`` ``-1`` stores nothing; ``segments`` ``[n, 4]`` int32 are DeepInfer's load segments: a page,
   the first and one past the last entry of it, and where in the output they go.
 
@@ -86,6 +87,8 @@ def quantize(p: Pieces, values: torch.Tensor, fmt: str) -> torch.Tensor:
         return p.fake_quant_fp4(values, formats.LATENT_BLOCK, True)
     if fmt == "key":
         return p.fake_quant_fp4(values, formats.BLOCK, False)
+    if fmt == "v4":
+        return formats.fake_quant_v4(values)
     raise ValueError(f"no record format {fmt!r}")
 
 
@@ -108,6 +111,8 @@ def write(cache: torch.Tensor, rows: torch.Tensor, values: torch.Tensor, fmt: st
         cache[safe] = formats.pack_kv(values)
     elif fmt == "latent":
         cache[safe] = formats.pack_latent(values)
+    elif fmt == "v4":
+        cache[safe] = formats.pack_v4(values)
     else:
         data, scales = formats.quantize_fp4(values.float())
         held, held_scales = formats.key_sections(cache, entries, values.shape[-1])
@@ -141,10 +146,10 @@ def load_values(cache: torch.Tensor, entries: int, segments: torch.Tensor, total
                 out: torch.Tensor | None = None) -> torch.Tensor:
     """``load_paged_kv_cache`` of window KV or latent records: their values ``[total, D]`` bf16."""
     src, dst = expand(segments, entries, total)
-    unpack = formats.unpack_kv if fmt == "fp8" else formats.unpack_latent
+    unpack = {"fp8": formats.unpack_kv, "latent": formats.unpack_latent, "v4": formats.unpack_v4}[fmt]
     if out is None:
-        out = torch.zeros(total, cache.shape[-1] * (32 if fmt == "fp8" else 16) // (33 if fmt == "fp8" else 9),
-                          dtype=torch.bfloat16, device=cache.device)
+        width = 512 if fmt == "v4" else cache.shape[-1] * (32 if fmt == "fp8" else 16) // (33 if fmt == "fp8" else 9)
+        out = torch.zeros(total, width, dtype=torch.bfloat16, device=cache.device)
     else:
         out.zero_()
     out[dst] = unpack(cache[src]).to(torch.bfloat16)
