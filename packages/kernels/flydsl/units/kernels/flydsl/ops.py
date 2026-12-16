@@ -39,6 +39,7 @@ from aiter.ops.flydsl.gemm_a8w8_mxfp8 import run_gemm_a8w8_mxfp8
 from aiter.ops.flydsl.kernels.mega_moe.quant import mxfp4_moe_scale_sort, per_1x32_mx_quant
 from aiter.ops.flydsl.kernels.moe_sorting_kernel import moe_sorting_flydsl, moe_sorting_get_workspace_size
 from aiter.ops.flydsl.mega_mhc_kernels import flydsl_mega_mhc
+from aiter.ops.flydsl.mxscale_preshuffle_kernels import pick_mxfp8_kernel_name_gfx950
 
 from kernels import ds1017_formats as formats
 from kernels.flydsl import sparse_mla
@@ -82,10 +83,13 @@ rows are as many or more (the last past them)."""
 
 
 def gemm_kernel(m: int, n: int, k: int) -> str | None:
-    """``GEMM_TILES``' kernel for an ``[m, k] x [n, k]`` call; ``None`` (FlyDSL's pick) for other shapes."""
+    """``GEMM_TILES``' kernel for an ``[m, k] x [n, k]`` call. Other shapes (a rank's part under tensor
+    parallelism) take FlyDSL's pick for the rows rounded up to a power of two past 16: its pick for the
+    rows themselves is another tile at most row counts, each compiled at its first call (about 0.3 s, at
+    every prefill of a new length)."""
     tiles = GEMM_TILES.get((n, k))
     if tiles is None:
-        return None
+        return pick_mxfp8_kernel_name_gfx950(m if m <= 16 else 1 << (m - 1).bit_length(), n, k)
     return "flydsl_mxpsh_" + next((name for rows, name in tiles if m <= rows), tiles[-1][1])
 
 

@@ -197,6 +197,12 @@ def _index_scores_kernel(iq_ptr, w_ptr, cs_ptr, pos_ptr, cache_ptr, table_ptr, l
     length = tl.load(lens_ptr + i)
     if tile * BLOCK >= length:
         return
+    if CAND:  # a tile with no candidate block: -inf, no key read
+        j0 = tile * BLOCK + tl.arange(0, BLOCK)
+        inside = (j0 < length) & (j0 < width)
+        if tl.max(tl.load(cand_ptr + i * stride_cand + j0 // CBLOCK, mask=inside, other=0).to(tl.int32), axis=0) == 0:
+            tl.store(out_ptr + i * stride_out + j0, tl.full((BLOCK,), float("-inf"), dtype=tl.float32), mask=j0 < width)
+            return
     heads = tl.arange(0, HEADS)
     half = tl.arange(0, DIM // 2)
     groups = tl.arange(0, DIM // 32)
@@ -274,3 +280,28 @@ def candidate_bitmap(ids: torch.Tensor, blocks: int) -> torch.Tensor:
     if n:
         _candidate_bitmap_kernel[(n,)](ids.contiguous(), out, k, k, blocks, BLOCK=1024, num_warps=4)
     return out
+
+
+@triton.jit
+def _every_row_kernel(pages_ptr, lens_ptr, out_ptr, count_ptr, stride_pages, stride_out, ENTRIES: tl.constexpr,
+                      TOPK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64)
+    length = tl.minimum(tl.load(lens_ptr + i), TOPK)
+    j = tl.arange(0, TOPK)
+    page = tl.load(pages_ptr + i * stride_pages + j // ENTRIES, mask=j < length, other=0)
+    tl.store(out_ptr + i * stride_out + j, tl.where(j < length, page * ENTRIES + j % ENTRIES, -1))
+    tl.store(count_ptr + i, length)
+
+
+def every_row(pages: torch.Tensor, lens: torch.Tensor, entries: int, topk: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The top-k of rows whose lengths fit it, unscored: every row in order (SGLang's decode indexer when
+    ``low_ratio_decode_rows_are_identity``), as cache rows of ``pages`` ``[n, pages]`` (``entries`` rows a
+    page), ``-1`` past the length: the table ``[n, topk]`` int32 and each row's count."""
+    n = lens.shape[0]
+    out = torch.empty((n, topk), dtype=torch.int32, device=lens.device)
+    count = torch.empty(n, dtype=torch.int32, device=lens.device)
+    if n:
+        pages = pages if pages.stride(-1) == 1 else pages.contiguous()
+        _every_row_kernel[(n,)](pages, lens, out, count, pages.stride(0), topk, ENTRIES=entries, TOPK=topk,
+                                num_warps=4)
+    return out, count

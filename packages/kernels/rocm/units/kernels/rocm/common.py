@@ -505,6 +505,35 @@ def quant_index_q(q: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tenso
             records[:, dim // 2:].reshape(n, heads, dim // BLOCK).contiguous())
 
 
+@triton.jit
+def _engram_hash_kernel(tok_ptr, mul_ptr, primes_ptr, off_ptr, out_ptr, stride_tok, LAYERS: tl.constexpr,
+                        NGRAM: tl.constexpr, HEADS: tl.constexpr, COLS: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, COLS)
+    live = cols < (NGRAM - 1) * HEADS
+    grams = cols // HEADS + 1  # a column's n-gram: the token and the grams - 1 before it
+    for layer in tl.static_range(LAYERS):
+        rolling = tl.zeros((COLS,), dtype=tl.int64)
+        for j in tl.static_range(NGRAM):
+            product = tl.load(tok_ptr + i * stride_tok + j).to(tl.int64) * tl.load(mul_ptr + layer * NGRAM + j).to(tl.int64)
+            rolling = tl.where(j <= grams, rolling ^ product, rolling)
+        at = layer * (NGRAM - 1) * HEADS + cols
+        prime = tl.load(primes_ptr + at, mask=live, other=1).to(tl.int64)
+        rest = rolling % prime
+        rest = tl.where(rest < 0, rest + prime, rest)  # torch's modulo: the divisor's sign
+        tl.store(out_ptr + (i * LAYERS + layer) * ((NGRAM - 1) * HEADS) + cols,
+                 rest + tl.load(off_ptr + at, mask=live, other=0).to(tl.int64), mask=live)
+
+
 def engram_hash(tokens: torch.Tensor, multipliers: torch.Tensor, primes: torch.Tensor, offsets: torch.Tensor
                 ) -> torch.Tensor:
-    return compose.engram_hash(tokens, multipliers, primes, offsets)
+    """``compose.engram_hash`` in one kernel (integers: the same values)."""
+    n, ngram = tokens.shape
+    layers, _, heads = primes.shape
+    out = torch.empty((n, layers, (ngram - 1) * heads), dtype=torch.int64, device=tokens.device)
+    if n:
+        tokens = tokens if tokens.stride(-1) == 1 else tokens.contiguous()
+        _engram_hash_kernel[(n,)](tokens, multipliers.contiguous(), primes.contiguous(), offsets.contiguous(), out,
+                                  tokens.stride(0), LAYERS=layers, NGRAM=ngram, HEADS=heads,
+                                  COLS=triton.next_power_of_2((ngram - 1) * heads), num_warps=1)
+    return out

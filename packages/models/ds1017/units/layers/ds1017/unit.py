@@ -335,12 +335,17 @@ class Layers:
         self.engram_local = group.size == 1 or self.engram_host
         """No rank brings in another's Engram rows (``fetch``, ``ds.engram_fetch@1``)."""
         self.moe_group: Any = group if self.tp == 1 else Solo()
+        """The ranks the MoE's tokens travel among (expert parallelism); with ``tp``, none."""
         self.mono_wanted = bool(config["dsv4.mono"]) if "dsv4.mono" in config else False
         """Decode steps on the AMD monokernel (``ds1017_mono``)."""
         if self.mono_wanted and (self.tp not in (2, 4) or not v4):
             raise ValueError(f"dsv4.mono needs dsv4.tp 2 or 4 (not {self.tp}) and dsv4.kv_layout = v4")
         self.mono: Any = None
-        """The ranks the MoE's tokens travel among (expert parallelism); with ``tp``, none."""
+        self.scored = True
+        """The prepared decode step's indexers score: some row's compressed context is longer than the top-k
+        (else the monokernel's take every row in order, unscored: ``Mono.select``). Its graphs come in both
+        variants (``graph_variants``)."""
+        self._recording: bool | None = None
         self.placement = placement
         """``expert.placement@1``: the slot of each expert, when they are placed by the tokens they take."""
         self.chosen: Mapping[str, Mapping[str, str]] = {}
@@ -703,8 +708,20 @@ class Layers:
                                          shuffled=self.dense_layout() == formats.PRESHUFFLED_DENSE)
         return self.mono.forward(model, input_ids, positions, last_index, captured, weights)
 
+    def graph_variants(self, size: int) -> tuple[bool, ...]:
+        """``core.plan.graph.varied_backends``: with the monokernel, a decode graph whose indexers score and
+        one whose indexers take every row (``scored``)."""
+        return (True, False) if self.mono_wanted else (True,)
+
+    def graph_variant(self) -> bool:
+        return self.scored
+
+    def record_graph_variant(self, key: bool | None) -> None:
+        self._recording = key
+
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
         self._sync_flags()
+        self.scored = True
         self._verify = None
         # A verify step (a decode plan with draft tokens; a prefill's plan names them too) is a decode
         # step of ``draft_tokens`` tokens a row, each at its own position: the slot rings' spare entries
@@ -774,6 +791,9 @@ class Layers:
             ratios = {r for r in self.cfg.compress_ratios[:self.cfg.num_hidden_layers] if r}
             self.extent = {r: self.max_context_len // r if key.bucket else max((p + 1) // r for p in starts)
                            for r in ratios}
+            if self.mono_wanted:
+                self.scored = (self._recording if self._recording is not None else
+                               any((p + 1) // r > self.cfg.index_topk for p in starts for r in ratios))
         else:
             self._prepare_laid_out(plan, has_yoco)
 
