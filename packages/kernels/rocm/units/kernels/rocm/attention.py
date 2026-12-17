@@ -112,11 +112,13 @@ def _cache_attn_kernel(Q, K, E, I, EI, L, EL, Acc, Max, Sum, Out, Sink,
                        IS: gl.constexpr, EIS: gl.constexpr, NK: gl.constexpr, NE: gl.constexpr,
                        KFP4: gl.constexpr, EFP4: gl.constexpr, KBUFFER: gl.constexpr, EBUFFER: gl.constexpr,
                        SPLITS: gl.constexpr, SCALE: gl.constexpr, BLOCK: gl.constexpr,
-                       CS=None, POS=None, CSS: gl.constexpr = 0, ROTARY: gl.constexpr = 0):
+                       CS=None, POS=None, CSS: gl.constexpr = 0, ROTARY: gl.constexpr = 0,
+                       HAS_L: gl.constexpr = False, HAS_EL: gl.constexpr = False):
     """Grid (tokens, splits, head groups of 16). Split ``s`` takes tiles ``s``, ``s + SPLITS``, ... of
     each of the two lists (the window's records in ``K``, then the latents' in ``E``). ``ROTARY``: the
     queries' last ``ROTARY`` values rotated first by the token's position (``common.rope_fused``: the
-    table ``CS`` of cosines then sines, ``CSS`` apart, at ``POS``; fp32, rounded to bf16)."""
+    table ``CS`` of cosines then sines, ``CSS`` apart, at ``POS``; fp32, rounded to bf16). ``HAS_L`` /
+    ``HAS_EL``: each token's count of listed rows ``L`` / ``EL`` (the rest of its list ``-1``): no tile past it."""
     t, split, hg = gl.program_id(0).to(gl.int64), gl.program_id(1), gl.program_id(2)
     MF: gl.constexpr = gl.amd.AMDMFMALayout(version=4, instr_shape=[16, 16, 16], transposed=True,
                                             warps_per_cta=[1, 4])
@@ -151,10 +153,12 @@ def _cache_attn_kernel(Q, K, E, I, EI, L, EL, Acc, Max, Sum, Out, Sink,
             if segment == 0:
                 indices, width, stride, capacity = I, NK, IS, KN
                 cache, record, fp4, buffer = K, KR, KFP4, KBUFFER
+                length = gl.minimum(gl.load(L + t), width) if HAS_L else width
             else:
                 indices, width, stride, capacity = EI, NE, EIS, EN
                 cache, record, fp4, buffer = E, ER, EFP4, EBUFFER
-            length = width  # every listed row is read (``-1`` skipped)
+                length = gl.minimum(gl.load(EL + t), width) if HAS_EL else width
+            # every listed row up to the count is read (``-1`` skipped)
             if split * BLOCK < length:
                 kv, valid = _tile(cache, indices, t, split * BLOCK, length, stride, capacity, record, fp4, buffer, G,
                                   BLOCK)
@@ -206,12 +210,14 @@ def _combine_kernel(part_m, part_l, part_acc, sink_ptr, out_ptr, pm_stride_t, pm
 
 def cache_attn(q: torch.Tensor, window: torch.Tensor, window_idx: torch.Tensor, latents: torch.Tensor | None,
                latent_idx: torch.Tensor | None, sink: torch.Tensor, scale: float,
-               rope: tuple[torch.Tensor, torch.Tensor, int] | None = None) -> torch.Tensor:
+               rope: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+               counts: tuple[torch.Tensor | None, torch.Tensor | None] = (None, None)) -> torch.Tensor:
     """``ds.cache_attn@1``: ``q`` ``[tokens, heads, 512]`` bf16 over the window's records ``window``
     (any shape ending in the record) at the rows ``window_idx`` ``[tokens, w]`` and the latents' records
     ``latents`` at ``latent_idx`` ``[tokens, k]``, ``-1`` none (anywhere in a list: every listed row is
     read). ``rope``: ``q`` before its rotation, and the table, positions and rotary width that rotate it
-    (``common.rope_fused``) in the kernel. ``[tokens, heads, 512]`` bf16."""
+    (``common.rope_fused``) in the kernel. ``counts``: each token's rows of the window's list and of the latents'
+    (int32 ``[tokens]``; its list ``-1`` past them), the tiles past them left out. ``[tokens, heads, 512]`` bf16."""
     tokens, heads, dim = q.shape
     assert dim == DIM and q.dtype == torch.bfloat16, (q.shape, q.dtype)
     if tokens == 0:
@@ -239,12 +245,17 @@ def cache_attn(q: torch.Tensor, window: torch.Tensor, window_idx: torch.Tensor, 
         maximum = torch.empty((tokens, splits, heads), dtype=torch.float32, device=q.device)
         total = torch.empty_like(maximum)
     sink = sink.contiguous()
+    lc, ec = counts
+    lc = lc if lc is not None and lc.dtype == torch.int32 and lc.numel() >= tokens else None
+    ec = ec if ec is not None and ec.dtype == torch.int32 and ec.numel() >= tokens and extra else None
     _cache_attn_kernel[(tokens, splits, groups)](
-        q, k_rows, e_rows, idx, e_idx, idx, idx, acc, maximum, total, out, sink,
+        q, k_rows, e_rows, idx, e_idx, lc if lc is not None else idx, ec if ec is not None else idx, acc, maximum,
+        total, out, sink,
         QS=q.stride(0), QH=q.stride(1), H=heads, KR=k_rows.stride(0), ER=e_rows.stride(0),
         KN=k_rows.shape[0], EN=e_rows.shape[0], IS=idx.stride(0), EIS=e_idx.stride(0), NK=idx.shape[1], NE=extra,
         KFP4=False, EFP4=True, KBUFFER=k_rows.numel() < 2 ** 31, EBUFFER=e_rows.numel() < 2 ** 31,
         SPLITS=splits, SCALE=scale, BLOCK=TILE, num_warps=4,
+        HAS_L=lc is not None, HAS_EL=ec is not None,
         **({} if rope is None else dict(CS=rope[0], POS=rope[1], CSS=rope[0].stride(0), ROTARY=rope[2])))
     if splits > 1:
         _combine_kernel[(tokens, heads)](

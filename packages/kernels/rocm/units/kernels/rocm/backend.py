@@ -209,7 +209,8 @@ class Backend:
         if q.dtype == torch.bfloat16 and q.shape[-1] == attention.DIM and rotary:
             # the queries' rotation in the attention kernel (the same bits as rope_fused before it)
             o = attention.cache_attn(q if q.stride(-1) == 1 else q.contiguous(), window, window_idx, latents,
-                                     latent_idx, sink.contiguous(), scale, (cos_sin, positions, rotary))
+                                     latent_idx, sink.contiguous(), scale, (cos_sin, positions, rotary),
+                                     (window_cnt, latent_cnt))
         else:
             o = common.cache_attn(common.rope_fused(q, cos_sin, positions, rotary), window, window_idx, latents,
                                   latent_idx, sink, scale)

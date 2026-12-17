@@ -1679,7 +1679,7 @@ class Layers:
             latents = chosen = chosen_cnt = None
             if ratio:
                 latents, chosen = self._compressed(layer, x, iq, w)
-                chosen_cnt = step.get(("chosen_cnt", ratio)) if self.mega_decode_attn.get(self.table, False) else None
+                chosen_cnt = step.get(("chosen_cnt", ratio))
             self.stamp("att:compress_index")
             out = self.k("ds.cache_attn_out@1")(
                 q, table, pos32, rd, ring, step["window"], latents, chosen, sink, dim ** -0.5, cfg.o_groups,
@@ -1966,7 +1966,9 @@ class Layers:
                 lens32 = step["lens32", ratio] = ((pos32 + 1) // ratio).contiguous()
             from models import ds1017_mono_triton
 
-            return ds1017_mono_triton.every_row(step["pages32"], lens32, entries, cfg.index_topk)[0]
+            table, step["last_latent_cnt"] = ds1017_mono_triton.every_row(step["pages32"], lens32, entries,
+                                                                          cfg.index_topk)
+            return table
         raw_w = step.pop(("_pre_idx_weights", layer), None)
         if raw_w is None:
             raw_w = self.k("ds.linear@1")(x, w["attn.indexer.weights_proj.weight"])
@@ -1974,8 +1976,8 @@ class Layers:
             lens32 = step.get(("lens32", ratio))
             if lens32 is None:
                 lens32 = step["lens32", ratio] = ((pos32 + 1) // ratio).contiguous()
-            table, _, picked = self.decode_index.choose(self, layer, ratio, iq, raw_w, keys, entries, lens32,
-                                                        step["pages32"], step.get("candidate_blocks"))
+            table, step["last_latent_cnt"], picked = self.decode_index.choose(
+                self, layer, ratio, iq, raw_w, keys, entries, lens32, step["pages32"], step.get("candidate_blocks"))
             if picked is not None:
                 step["candidate_blocks"] = picked
             return table

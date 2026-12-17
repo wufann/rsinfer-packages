@@ -35,6 +35,7 @@ from types import MappingProxyType
 from typing import Any, NamedTuple
 
 import torch
+from aiter.fused_moe import _flydsl_v2_stage2_wrapper
 from aiter.ops.flydsl import moe_kernels
 from aiter.ops.quant import fused_dynamic_mx_quant_moe_sort_hip
 from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import run_bmm_a8w8_mxfp8_gfx950
@@ -165,6 +166,13 @@ SPLIT = Tiles(16, "flydsl_moe1_afp8_wfp4_bf16_t16x128x256_w3_gui", "flydsl_moe2_
 """For an expert split among ranks (tensor parallelism: every expert on every rank, a slice of its intermediate;
 ``SPLIT_INTER``) below ``MANY_FROM`` rows: a few rows an expert, 8-12% faster than ``FEW`` from 8 to 512 rows
 (TP2's 1152 a rank, random routing, MI355X; agentx/bench_flymoe_tiles.py)."""
+LAYOUT = Tiles(32, "flydsl_moe1_afp8_wfp4_bf16_t32x64x256_w3_gui_kw2_fp8",
+               "flydsl_moe2_layout_afp8_wfp4_bf16_t32x256x128_atomic_nt_sbm32")
+"""For split experts from ``LAYOUT_FROM`` rows: the kernels aiter picks for SGLang's TP2 call (stage 1 writing its
+rows in the sorted "v2" layout, stage 2 MXMOE's GEMM on them), stage 2 per (token, choice) and reduced here (no
+atomics); 2-6% faster than ``SPLIT`` from 24 to 64 rows, its stage 1's sums split over two waves (a hidden value's
+FP8 rounding may differ: 1e-3 of the output at most; agentx/probe_moe_v2.py)."""
+LAYOUT_FROM = 24
 SPLIT_INTER = 1152
 """Up to how wide an intermediate a rank holds ``SPLIT`` is for."""
 MANY = Tiles(128, "flydsl_moe1_afp8_wfp4_bf16_t128x256x256_w2_gui",
@@ -243,7 +251,7 @@ class FlyMoE:
         device, topk, experts = x.device, ids.shape[1], w13.shape[0]
         slots = expert_mask.numel() if expert_mask is not None else experts
         tiles = (MANY if (expected if expected is not None else rows) >= MANY_FROM
-                 else SPLIT if w13.shape[1] <= 2 * SPLIT_INTER else FEW)
+                 else (LAYOUT if rows >= LAYOUT_FROM else SPLIT) if w13.shape[1] <= 2 * SPLIT_INTER else FEW)
         bm = tiles.block_m
         ids = ids if ids.dtype == torch.int32 and ids.is_contiguous() else ids.to(torch.int32).contiguous()
 
@@ -286,11 +294,23 @@ class FlyMoE:
             w1_scale=p13.view(experts * w13.shape[1], -1).view(E8M0), a1_scale=x_scales.view(E8M0),
             use_async_copy=True, k_batch=p1.get("k_batch", 1), waves_per_eu=p1.get("waves_per_eu"),
             b_nt=p1.get("b_nt", 2), gate_mode=p1.get("gate_mode", "separated"), xcd_swizzle=p1.get("xcd_swizzle", 0),
-            swiglu_limit=limit if limit > 0 else None, k_wave=p1.get("k_wave", 1))
+            swiglu_limit=limit if limit > 0 else None, k_wave=p1.get("k_wave", 1), v2_output_layout=tiles is LAYOUT)
 
+        per_choice = torch.empty((rows, topk, dim), dtype=torch.bfloat16, device=device)
+        if tiles is LAYOUT:
+            # the MXMOE stage 2 reading stage 1's sorted rows, each (token, choice) row written apart
+            _flydsl_v2_stage2_wrapper(hidden, None, w2.view(FP4), sorted_ids, sorted_experts, valid, None, topk,
+                                      kernelName=tiles.stage2, model_dim=dim, inter_dim=w2.shape[2] * 2,
+                                      num_experts=experts, w2_scale=p2.view(experts * w2.shape[1], -1).view(E8M0),
+                                      a2_scale=hidden_scales, sorted_weights=sorted_weights, block_m=bm,
+                                      per_slot_out=per_choice, expert_mask=expert_mask, topk_ids=ids,
+                                      use_valid_token_count=num_local_tokens is not None)
+            out = torch.empty((rows, dim), dtype=torch.bfloat16, device=device)
+            count = num_local_tokens if num_local_tokens is not None else self._count(device, rows)
+            reduce_rows(per_choice, out, rows, topk, dim, expert_mask, ids, count)
+            return out
         p2_ = moe_kernels.get_flydsl_kernel_params(tiles.stage2)
         assert p2_ is not None
-        per_choice = torch.empty((rows, topk, dim), dtype=torch.bfloat16, device=device)
         moe_kernels.flydsl_moe_stage2(
             hidden.view(rows, topk, -1), w2.view(FP4), sorted_ids, sorted_experts, valid, per_choice, topk,
             tile_m=p2_["tile_m"], tile_n=p2_["tile_n"], tile_k=p2_["tile_k"], a_dtype="fp8", b_dtype="fp4",
