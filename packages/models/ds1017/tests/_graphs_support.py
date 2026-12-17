@@ -64,9 +64,10 @@ def with_graphs(w: Worker, sizes: list[int]) -> list[int]:
         graph = GraphPlan(size, torch.device("cpu"), plans.eager.backends)
 
         def forward(graph: GraphPlan = graph) -> None:
-            assert graph.output is not None
+            # the output of the variant the step's prepare chose (GraphPlan.run replays that one)
+            output = graph.graphs[tuple(b.graph_variant() for b in graph.varied)][1]
             with torch.inference_mode():
-                graph.output.copy_(model.forward(graph.inputs, graph.positions, graph.last_index))
+                output.copy_(model.forward(graph.inputs, graph.positions, graph.last_index))
 
         graph.capture(batch, model, stores, StandInRecorder(StandInGraph(forward, replays, size), undo))
         graphs[size] = graph

@@ -82,13 +82,35 @@ GEMM_TILES: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] = MappingProxy
 rows are as many or more (the last past them)."""
 
 
+DECODE_TILES: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] = MappingProxyType({
+    # A rank's part of DS 1017's dense shapes under TP2 (wq_b, wo_b, the shared expert's w13 and w2), at a
+    # decode step's rows: as ``GEMM_TILES`` (agentx/tune_flydsl_gemm.py, MI355X, 2026-12-17).
+    (16384, 1280): ((1, "16x32x256_F8_F8_B16_w4_x0_sk1_pf_nt"), (8, "16x32x256_F8_F8_B16_w4_x0_sk1_pf_nt"),
+                    (16, "16x32x256_F8_F8_B16_w0_x0_sk1_pf_nt"), (32, "48x32x256_F8_F8_B16_w0_x0_sk1_pf_nt"),
+                    (64, "64x32x256_F8_F8_B16_w0_x0_sk1_pf_nt")),
+    (5120, 4096): ((1, "16x32x512_F8_F8_B16_w0_x4_sk4_fsk_pf_nt"), (8, "16x32x512_F8_F8_B16_w4_x0_sk4_fsk_pf_nt"),
+                   (16, "16x16x512_F8_F8_B16_w4_x4_sk1_pf_nt"), (32, "32x32x512_F8_F8_B16_w0_x0_sk1_pf_nt"),
+                   (64, "32x32x512_F8_F8_B16_w4_x4_sk1")),
+    (2304, 5120): ((1, "16x16x512_F8_F8_B16_w2_x4_sk5_fsk_pf_nt"), (8, "16x16x512_F8_F8_B16_w4_x4_sk5_fsk_pf_nt"),
+                   (16, "16x32x512_F8_F8_B16_w4_x0_sk5_fsk_pf_nt"), (32, "32x64x512_F8_F8_B16_w2_x0_sk5_fsk_pf_nt"),
+                   (64, "32x32x512_F8_F8_B16_w2_x4_sk5_fsk")),
+    (5120, 1152): ((1, "32x32x128_F8_F8_B16_w0_x4_sk1_pf_nt"), (8, "32x32x128_F8_F8_B16_w2_x0_sk1_pf_nt"),
+                   (16, "32x32x128_F8_F8_B16_w2_x0_sk1_pf_nt"), (32, "32x32x128_F8_F8_B16_w2_x0_sk1_pf_nt"),
+                   (64, "32x16x128_F8_F8_B16_w0_x4_sk1_pf")),
+})
+"""Tuned up to a decode step's rows only: more rows take FlyDSL's pick."""
+
+
 def gemm_kernel(m: int, n: int, k: int) -> str | None:
-    """``GEMM_TILES``' kernel for an ``[m, k] x [n, k]`` call. Other shapes (a rank's part under tensor
-    parallelism) take FlyDSL's pick for the rows rounded up to a power of two past 16: its pick for the
+    """``GEMM_TILES``' kernel for an ``[m, k] x [n, k]`` call, or ``DECODE_TILES``' up to their rows. Other
+    shapes and rows take FlyDSL's pick for the rows rounded up to a power of two past 16: its pick for the
     rows themselves is another tile at most row counts, each compiled at its first call (about 0.3 s, at
     every prefill of a new length)."""
     tiles = GEMM_TILES.get((n, k))
     if tiles is None:
+        decode = DECODE_TILES.get((n, k))
+        if decode is not None and m <= decode[-1][0]:
+            return "flydsl_mxpsh_" + next(name for rows, name in decode if m <= rows)
         return pick_mxfp8_kernel_name_gfx950(m if m <= 16 else 1 << (m - 1).bit_length(), n, k)
     return "flydsl_mxpsh_" + next((name for rows, name in tiles if m <= rows), tiles[-1][1])
 
@@ -133,6 +155,12 @@ class Tiles(NamedTuple):
 
 FEW = Tiles(64, "flydsl_moe1_afp8_wfp4_bf16_t64x128x256_w3_gui", "flydsl_moe2_afp8_wfp4_bf16_t64x256x256_reduce")
 """For a decode step's rows (fastest of FlyDSL's A8W4 tiles at 32 and 512 received rows on MI355X)."""
+SPLIT = Tiles(16, "flydsl_moe1_afp8_wfp4_bf16_t16x128x256_w3_gui", "flydsl_moe2_afp8_wfp4_bf16_t16x128x256_reduce_bnt2")
+"""For an expert split among ranks (tensor parallelism: every expert on every rank, a slice of its intermediate;
+``SPLIT_INTER``) below ``MANY_FROM`` rows: a few rows an expert, 8-12% faster than ``FEW`` from 8 to 512 rows
+(TP2's 1152 a rank, random routing, MI355X; agentx/bench_flymoe_tiles.py)."""
+SPLIT_INTER = 1152
+"""Up to how wide an intermediate a rank holds ``SPLIT`` is for."""
 MANY = Tiles(128, "flydsl_moe1_afp8_wfp4_bf16_t128x256x256_w2_gui",
              "flydsl_moe2_afp8_wfp4_bf16_t128x256x256_reduce_bnt2_persist")
 """For a prefill's (fastest at 6000)."""
@@ -177,7 +205,8 @@ class FlyMoE:
             x, scales = self.mxfp8(x.to(torch.bfloat16))
         device, topk, experts = x.device, ids.shape[1], w13.shape[0]
         slots = expert_mask.numel() if expert_mask is not None else experts
-        tiles = MANY if (expected if expected is not None else rows) >= MANY_FROM else FEW
+        tiles = (MANY if (expected if expected is not None else rows) >= MANY_FROM
+                 else SPLIT if w13.shape[1] <= 2 * SPLIT_INTER else FEW)
         bm = tiles.block_m
         ids = ids.to(torch.int32).contiguous()
 

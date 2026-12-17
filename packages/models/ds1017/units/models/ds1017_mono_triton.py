@@ -298,6 +298,11 @@ def every_row(pages: torch.Tensor, lens: torch.Tensor, entries: int, topk: int) 
     ``low_ratio_decode_rows_are_identity``), as cache rows of ``pages`` ``[n, pages]`` (``entries`` rows a
     page), ``-1`` past the length: the table ``[n, topk]`` int32 and each row's count."""
     n = lens.shape[0]
+    if not lens.is_cuda:  # the same in torch
+        j = torch.arange(topk, device=lens.device)
+        count = lens.to(torch.int32).clamp(max=topk)
+        page = pages.long().gather(1, (j // entries).clamp(max=pages.shape[1] - 1).expand(n, -1))
+        return torch.where(j < count[:, None].long(), page * entries + j % entries, -1).to(torch.int32), count
     out = torch.empty((n, topk), dtype=torch.int32, device=lens.device)
     count = torch.empty(n, dtype=torch.int32, device=lens.device)
     if n:
@@ -305,3 +310,51 @@ def every_row(pages: torch.Tensor, lens: torch.Tensor, entries: int, topk: int) 
         _every_row_kernel[(n,)](pages, lens, out, count, pages.stride(0), topk, ENTRIES=entries, TOPK=topk,
                                 num_warps=4)
     return out, count
+
+
+@triton.jit
+def _stamp_kernel(out_ptr, at):
+    dummy = tl.load(out_ptr + at)
+    t = tl.inline_asm_elementwise("s_memrealtime $0\ns_waitcnt lgkmcnt(0)", "=s,s", [dummy], dtype=tl.int64,
+                                  is_pure=False, pack=1)
+    tl.store(out_ptr + at, t)
+
+
+class Stamps:
+    """``RSI_STAMPS=n`` (a diagnosis): the device's real-time clock (100 MHz) written between the kernels of a
+    step, graphs included, where no profiler sees them; every n-th step prepared prints the time between the
+    marks of the step run last (a replay's, as its graph recorded them), summed by name."""
+
+    def __init__(self, every: int, device: torch.device) -> None:
+        self.every, self.buf = every, torch.zeros(8192, dtype=torch.int64, device=device)
+        self.names: list[str] = []
+        self.graph_names: list[str] = []
+        self.capturing = False
+        self.calls = 0
+        self.at = 0
+
+    def start(self) -> None:
+        self.at, self.names = 0, []
+        self.capturing = torch.cuda.is_current_stream_capturing()
+
+    def report(self) -> None:
+        self.calls += 1
+        names = self.graph_names
+        if self.calls % self.every or not names:
+            return
+        torch.cuda.synchronize()
+        t = self.buf[:len(names)].tolist()
+        total: dict[str, float] = {}
+        for i in range(1, len(names)):
+            total[names[i]] = total.get(names[i], 0.0) + (t[i] - t[i - 1]) / 100
+        import sys
+        print(f"stamps: {(t[len(names) - 1] - t[0]) / 1e5:.2f} ms, {len(names)} marks: " + ", ".join(
+            f"{k} {v / 1e3:.2f}" for k, v in sorted(total.items(), key=lambda kv: -kv[1])), file=sys.stderr, flush=True)
+
+    def __call__(self, name: str) -> None:
+        if self.at < self.buf.numel():
+            _stamp_kernel[(1,)](self.buf, self.at)
+            self.names.append(name)
+            self.at += 1
+            if self.capturing:
+                self.graph_names = self.names

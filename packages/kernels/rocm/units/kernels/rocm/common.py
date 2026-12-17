@@ -326,13 +326,18 @@ def engram_gate(x: torch.Tensor, kv: torch.Tensor, q_weight: torch.Tensor, k_wei
 
 @triton.jit
 def _gate_topk_kernel(scores_ptr, bias_ptr, w_ptr, i_ptr, n, route_scale, stride_s, TOPK: tl.constexpr,
-                      N: tl.constexpr):
+                      N: tl.constexpr, LOGITS: tl.constexpr):
     """One program a token: the ``TOPK`` largest ``scores + bias``, ties to the lower index (as a stable
-    descending sort), in that order; their scores normalized to sum 1 (plus 1e-20) times ``route_scale``."""
+    descending sort), in that order; their scores normalized to sum 1 (plus 1e-20) times ``route_scale``.
+    ``LOGITS``: ``scores_ptr`` holds the logits, and the scores are ``sqrt(softplus(logits))`` (torch's
+    ``softplus``: the logit itself above 20)."""
     t = tl.program_id(0)
     e = tl.arange(0, N)
     inside = e < n
     score = tl.load(scores_ptr + t * stride_s + e, mask=inside, other=0.0)
+    if LOGITS:
+        softplus = tl.where(score > 20.0, score, tl.extra.hip.libdevice.log1p(tl.extra.hip.libdevice.exp(score)))
+        score = tl.sqrt_rn(softplus)
     key = tl.where(inside, score + tl.load(bias_ptr + e, mask=inside, other=0.0), float("-inf"))
     picked = tl.zeros((N,), dtype=tl.int32)
     for i in tl.static_range(TOPK):  # pyright: ignore[reportGeneralTypeIssues]
@@ -349,6 +354,25 @@ def _gate_topk_kernel(scores_ptr, bias_ptr, w_ptr, i_ptr, n, route_scale, stride
         tl.store(w_ptr + t * TOPK + i, w * route_scale)
 
 
+@triton.jit
+def _add_round_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    at = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    inside = at < n
+    a = tl.load(a_ptr + at, mask=inside, other=0.0).to(tl.float32)
+    tl.store(out_ptr + at, (a + tl.load(b_ptr + at, mask=inside, other=0.0).to(tl.float32)).to(out_ptr.dtype.element_ty),
+             mask=inside)
+
+
+def add_round(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``(a.float() + b.float()).to(a.dtype)`` in one kernel (three in torch)."""
+    a, b = a.contiguous(), b.contiguous()
+    out = torch.empty_like(a)
+    n = a.numel()
+    if n:
+        _add_round_kernel[(triton.cdiv(n, 2048),)](a, b, out, n, BLOCK=2048, num_warps=4)
+    return out
+
+
 def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: int, route_scale: float
              ) -> tuple[torch.Tensor, torch.Tensor]:
     """The reference's gate, the experts tied at the ``topk``-th place taken by ``top``."""
@@ -357,16 +381,18 @@ def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: in
         logits = torch.mm(x.reshape(-1, x.shape[-1]), weight.t(), out_dtype=torch.float32)
     else:
         logits = F.linear(x.float(), weight.float())
-    scores = F.softplus(logits).sqrt()
-    tokens, n = scores.shape
+    tokens, n = logits.shape
     if 0 < tokens and n <= 1024 and topk <= 16 and bias.dtype == torch.float32:
-        # The choice, the gather and the normalization in one kernel (a sort and four torch calls)
+        # The scores, the choice, the gather and the normalization in one kernel (softplus, sqrt, a sort and four
+        # torch calls)
         weights = torch.empty((tokens, topk), dtype=torch.float32, device=x.device)
         indices = torch.empty((tokens, topk), dtype=torch.int64, device=x.device)
-        _gate_topk_kernel[(tokens,)](scores, bias.contiguous(), weights, indices, n, float(route_scale),
-                                     scores.stride(0), TOPK=topk,  # pyright: ignore[reportArgumentType]
-                                     N=triton.next_power_of_2(n))  # pyright: ignore[reportArgumentType]
+        _gate_topk_kernel[(tokens,)](logits, bias.contiguous(), weights, indices, n, float(route_scale),
+                                     logits.stride(0), TOPK=topk,  # pyright: ignore[reportArgumentType]
+                                     N=triton.next_power_of_2(n), LOGITS=True,  # pyright: ignore[reportArgumentType]
+                                     enable_fp_fusion=False)  # torch's softplus to the bit: no fused multiply-adds
         return weights, indices
+    scores = F.softplus(logits).sqrt()
     indices = top(scores + bias, topk)
     weights = scores.gather(1, indices)
     if topk > 1:

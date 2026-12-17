@@ -332,6 +332,12 @@ class MoriEP:
         """``ds.moe@1`` (``compose.moe``): among ranks with ``ep_experts``. Reads nothing back from the
         device, one rank or several: a graph records it."""
         b = self.backend
+        if group.size == 1 and x.dtype == torch.bfloat16 and x.is_cuda and x.shape[0]:
+            # compose.moe's: the routed sum (bf16 out of the experts) and the shared expert's added in fp32 and
+            # rounded once, in one kernel (four in compose's)
+            weights, indices = common.moe_gate(x, gate_weight, gate_bias, topk, route_scale)
+            routed = b.experts(x, weights, indices, w13, p13, w2, p2, limit, expected=x.shape[0])
+            return common.add_round(routed, b.shared_expert(x, sw13, ss13, sp13, sw2, ss2, sp2, limit))
         if group.size == 1 or x.dtype != torch.bfloat16:
             return compose.moe(common.moe_gate, b.moe_experts, self.ep_experts, b.shared_expert, group, x,
                                gate_weight, gate_bias, (w13, p13, w2, p2), (sw13, ss13, sp13, sw2, ss2, sp2), topk,

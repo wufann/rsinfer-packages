@@ -582,6 +582,14 @@ class DeepseekV41ForCausalLM:
         if layers.mono_step(input_ids.shape[0]):
             return layers.mono_forward(self, input_ids, positions, last_index, captured, weights)
         top = weights[cfg.num_hidden_layers]
+        if os.environ.get("RSI_STAMPS") and layers.stamps is None and input_ids.is_cuda:
+            from models import ds1017_mono_triton
+
+            layers.stamps = ds1017_mono_triton.Stamps(int(os.environ["RSI_STAMPS"]), input_ids.device)
+        if layers.stamps is not None:
+            layers.stamps.start()
+        st = layers.stamp
+        st("start")
         layers.begin(input_ids, positions)
         h = self.embedding.embed(input_ids, top["embed.weight"]).unsqueeze(1).expand(-1, cfg.hc_mult, -1).contiguous()
         # Each sublayer's mixes give the next sublayer its input: the first takes the stream's first copy.
@@ -594,13 +602,14 @@ class DeepseekV41ForCausalLM:
         selected_tail = False
         for i in range(cfg.num_hidden_layers):
             w = weights[i]
+            st("begin+embed+moe_tail" if i == 0 else "moe")
             if i in cfg.engram_layer_ids:
-                if x is not None:
-                    h, x = layers.hc_post(x, h, post, comb), None
-                h = layers.engram(i, h, w)
+                h, x = layers.engram_settled(i, x, h, post, comb, w), None
+                st("engram")
             at_yoco = i == cfg.n_prefill_layer and layers.layout is not None
             stage_attn = not (at_yoco and layers.compacts_yoco_boundary(h.shape[0]))
             y, h, attn_pre, post, comb = layers.hc_step(x, h, pre, post, comb, w, "attn", stage_attn=stage_attn)
+            st("hc_attn")
             if at_yoco:
                 y, h, attn_pre, post, comb, last_index = layers.consumer_inputs(y, h, attn_pre, post, comb,
                                                                               last_index, w)
@@ -617,8 +626,11 @@ class DeepseekV41ForCausalLM:
                 selected_tail = True
             else:
                 x = layers.attention(i, y, w)
+            st("attention")
             y, h, pre, post, comb = layers.hc_step(x, h, attn_pre, post, comb, w, "ffn")
+            st("hc_ffn")
             x = layers.moe(i, y, w)
+        st("moe")
         layers.end()
         if selected_tail and not last_index.numel():
             return torch.empty(0, cfg.vocab_size, dtype=torch.float32, device=h.device)
@@ -629,7 +641,10 @@ class DeepseekV41ForCausalLM:
             if idx is not None:
                 h, pre = h[idx], pre[idx]
             out = layers.norm(layers.hc_pre(h, pre), top["norm.weight"])
-        return layers.linear(out, top["head.weight"])
+        st("epilogue")
+        logits = layers.head(out, top["head.weight"])
+        st("head")
+        return logits
 
 
 def hf_config(path: str, inline: dict[str, Any]) -> dict[str, Any]:

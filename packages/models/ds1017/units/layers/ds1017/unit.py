@@ -46,7 +46,7 @@ import os
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -343,9 +343,17 @@ class Layers:
         self.mono: Any = None
         self.scored = True
         """The prepared decode step's indexers score: some row's compressed context is longer than the top-k
-        (else the monokernel's take every row in order, unscored: ``Mono.select``). Its graphs come in both
+        (else they take every row in order, unscored: ``_index``, ``Mono.select``). Its graphs come in both
         variants (``graph_variants``)."""
         self._recording: bool | None = None
+        self._car: Any = None
+        self._engram_qk: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.stamps: Any = None
+        """``RSI_STAMPS=n``: the device clock between the step's parts (``ds1017_mono_triton.Stamps``, a diagnosis)."""
+        """Engram layer -> its q weight and the product of its q and k weights (``engram_settled``)."""
+        self.decode_index = ds1017_mono.DecodeIndex()
+        """A decode step's indexer on SGLang's ROCm kernels (``_index``, ``Mono.select``)."""
+        """aiter's custom all-reduce (``_custom_ar``); False: none, NCCL's."""
         self.placement = placement
         """``expert.placement@1``: the slot of each expert, when they are placed by the tokens they take."""
         self.chosen: Mapping[str, Mapping[str, str]] = {}
@@ -709,9 +717,9 @@ class Layers:
         return self.mono.forward(model, input_ids, positions, last_index, captured, weights)
 
     def graph_variants(self, size: int) -> tuple[bool, ...]:
-        """``core.plan.graph.varied_backends``: with the monokernel, a decode graph whose indexers score and
-        one whose indexers take every row (``scored``)."""
-        return (True, False) if self.mono_wanted else (True,)
+        """``core.plan.graph.varied_backends``: with indexers, a decode graph whose indexers score and one
+        whose indexers take every row (``scored``)."""
+        return (True, False) if self.cfg.index_source_layer_ids else (True,)
 
     def graph_variant(self) -> bool:
         return self.scored
@@ -720,6 +728,8 @@ class Layers:
         self._recording = key
 
     def prepare(self, batch: PersistentBatch, plan: BatchPlan, key: PlanKey) -> None:
+        if self.stamps is not None and key.phase == "decode":
+            self.stamps.report()
         self._sync_flags()
         self.scored = True
         self._verify = None
@@ -791,7 +801,7 @@ class Layers:
             ratios = {r for r in self.cfg.compress_ratios[:self.cfg.num_hidden_layers] if r}
             self.extent = {r: self.max_context_len // r if key.bucket else max((p + 1) // r for p in starts)
                            for r in ratios}
-            if self.mono_wanted:
+            if self.cfg.index_source_layer_ids:
                 self.scored = (self._recording if self._recording is not None else
                                any((p + 1) // r > self.cfg.index_topk for p in starts for r in ratios))
         else:
@@ -1369,6 +1379,27 @@ class Layers:
     def linear(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return self.k("ds.linear@1")(x, weight)
 
+    def stamp(self, name: str) -> None:
+        """A mark of ``stamps`` (a diagnosis; nothing without ``RSI_STAMPS``)."""
+        if self.stamps is not None:
+            self.stamps(name)
+
+    def head(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        """The logits ``[rows, vocab]``: with ``tp`` on the cards, each rank its share of the vocabulary and one
+        all-gather (every rank reads a ``tp``-th of the head; the same products)."""
+        dg = self.group.device_group
+        vocab = weight.shape[0]
+        if self.tp == 1 or dg is None or not x.is_cuda or vocab % self.tp or not x.shape[0]:
+            return self.linear(x, weight)
+        import torch.distributed as dist
+
+        part = vocab // self.tp
+        local = self.linear(x, weight[self.group.rank * part:(self.group.rank + 1) * part]).contiguous()
+        rows = local.shape[0]
+        every = torch.empty((self.tp * rows, part), dtype=local.dtype, device=local.device)
+        dist.all_gather_into_tensor(every, local, group=dg)
+        return every.view(self.tp, rows, part).transpose(0, 1).reshape(rows, vocab)
+
     def norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         return self.k("ds.rms_norm@1")(x, weight, self.cfg.rms_norm_eps)
 
@@ -1423,6 +1454,36 @@ class Layers:
     def hc_post(self, y: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
         return self.k("ds.hc_post@1")(y, residual, post, comb)
 
+    def engram_settled(self, layer: int, y: torch.Tensor | None, h: torch.Tensor, post: torch.Tensor | None,
+                       comb: torch.Tensor | None, w: Weights) -> torch.Tensor:
+        """``engram`` on the stream the pending output ``y`` settles to (``hc_post``; ``y`` None: ``h`` as it is).
+        A decode step with the rows on this rank (``engram_local``) on the cards in four kernels, as the
+        monokernel's (``Mono.engram``): the rows gathered and dequantized where they are, ``wkv``'s FP8 GEMM,
+        and the post and the gate in one."""
+        ids = self.step.get("hashes")
+        if self.layout is not None or not self.engram_local or ids is None or not ids.is_cuda:
+            if y is not None:
+                assert post is not None and comb is not None
+                h = self.hc_post(y, h, post, comb)
+            return self.engram(layer, h, w)
+        from models import ds1017_mono_triton
+
+        cfg = self.cfg
+        index = cfg.engram_layer_ids.index(layer)
+        tables, scales = self.tables()
+        qk = self._engram_qk.get(layer)
+        if qk is None or qk[0] is not w["engram.q_weight"]:
+            qk = self._engram_qk[layer] = (w["engram.q_weight"], (w["engram.q_weight"].float()
+                                                                  * w["engram.k_weight"].float()).contiguous())
+        rows = ds1017_mono_triton.engram_rows(*ds1017_host.device_addresses(tables[index], scales[index],
+                                                                            self.host_addresses),
+                                              ids[:, index], tables[index].shape[-1], scales[index].shape[-1])
+        kv = self.k("ds.linear_fp8@1")(rows, w["engram.wkv.weight"], w["engram.wkv.scale"], w["engram.wkv.packed"])
+        if layer == self._last_engram:
+            self.step.pop("hashes", None)
+        return ds1017_mono_triton.post_gate(y, h, post.view(h.shape[0], -1) if post is not None else None, comb, kv,
+                                            qk[1], cfg.rms_norm_eps)
+
     def engram(self, layer: int, x: torch.Tensor, w: Weights) -> torch.Tensor:
         """``Engram.forward`` on the stream ``[tokens, hc, dim]``: the layer's table rows at the hash ids,
         projected to one key per copy and a shared value, added through a gate."""
@@ -1454,12 +1515,63 @@ class Layers:
         cfg = self.cfg
         # Among ranks this rank's stacks hold its part of the layer's experts, where the placement says;
         # with ``tp`` a slice of every expert, its output a partial sum.
-        return self.tp_reduce(self.k("ds.moe@1")(
+        out = self.k("ds.moe@1")(
             self.moe_group, x, w["ffn.gate.weight"], w["ffn.gate.bias"], w["ffn.gate.bf16"],
             *(w[f"ffn.experts.{m}.{part}"] for m in ("w13", "w2") for part in ("weight", "packed")),
             *(w[f"ffn.shared_experts.{m}.{part}"] for m in ("w13", "w2") for part in ("weight", "scale", "packed")),
             cfg.num_experts_per_tok, cfg.routed_scaling_factor, cfg.swiglu_limit, *self.placement.maps(layer),
-            self.decode_valid if self.layout is None and x.shape[0] else None))
+            self.decode_valid if self.layout is None and x.shape[0] else None)
+        self.stamp("moe_compute")
+        return self.tp_reduce(out)
+
+    def _custom_ar(self, device: torch.device) -> Any:
+        """aiter's custom all-reduce over the ranks' IPC buffers (SGLang's on ROCm): a decode step's sums in
+        5-13 us where NCCL takes 16-23 (MI355X, 2 ranks, 16-64 rows). Made at the first sum outside a capture,
+        on every rank at once (the forwards run in step); ``RSI_CUSTOM_AR=0``, or no aiter: NCCL's."""
+        if self._car is None and not torch.cuda.is_current_stream_capturing():
+            import torch.distributed as dist
+
+            self._car = False
+            if os.environ.get("RSI_CUSTOM_AR", "1") == "1" and self.group.size == dist.get_world_size():
+                try:
+                    from aiter.dist.device_communicators.custom_all_reduce import (  # pyright: ignore[reportMissingImports]
+                        CustomAllreduce,
+                    )
+
+                    c10d = dist.distributed_c10d
+                    default = c10d._get_default_store
+                    store = self._tcp_store(default())
+                    c10d._get_default_store = lambda: store  # aiter exchanges its IPC handles over a TCPStore only
+                    try:
+                        car = CustomAllreduce(cast(Any, dist.group.WORLD), device, max_size=64 << 20)
+                    finally:
+                        c10d._get_default_store = default
+                    self._car = False if car.disabled else car
+                except ImportError:
+                    pass
+        return self._car or None
+
+    _stores = 0
+
+    def _tcp_store(self, store: Any) -> Any:
+        """A TCPStore of the ranks (rank 0's, on this host: a custom all-reduce's ranks share it), its port
+        passed through the default store (a FileStore with a ``file://`` rendezvous)."""
+        import torch.distributed as dist
+
+        prefix, tcp = dist.PrefixStore, dist.TCPStore  # pyright: ignore[reportPrivateImportUsage]
+        s = store
+        while isinstance(s, prefix):
+            s = s.underlying_store
+        if isinstance(s, tcp):
+            return store
+        Layers._stores += 1
+        key, rank, size = f"rsinfer.ds1017.car_port.{Layers._stores}", dist.get_rank(), dist.get_world_size()
+        if rank == 0:
+            self._tcp = tcp("127.0.0.1", 0, size, is_master=True, wait_for_workers=False)
+            store.set(key, str(self._tcp.port))
+        else:
+            self._tcp = tcp("127.0.0.1", int(store.get(key)), size, is_master=False)
+        return self._tcp
 
     def tp_reduce(self, x: torch.Tensor) -> torch.Tensor:
         """With ``tp``, the ranks' partial sums ``x`` added up (every rank gets the same sum)."""
@@ -1469,7 +1581,12 @@ class Layers:
         if dg is not None and x.is_cuda:
             import torch.distributed as dist
 
-            dist.all_reduce(x, group=dg)
+            car = self._custom_ar(x.device)
+            if car is not None and car.should_custom_ar(x):
+                x = car.all_reduce(x)
+            else:
+                dist.all_reduce(x, group=dg)
+            self.stamp("reduce")
             return x
         return self.group.reduce(x.float()).to(x.dtype)  # over the host: gloo adds no bf16
 
@@ -1507,7 +1624,9 @@ class Layers:
                   selected: torch.Tensor | slice | None = None) -> torch.Tensor:
         """``Attention.forward`` on a layer's normed input ``[tokens, dim]`` (of the tokens ``selected``);
         with ``tp`` over this rank's heads, the ranks' outputs added up."""
-        return self.tp_reduce(self._attention(layer, x, w, selected))
+        out = self._attention(layer, x, w, selected)
+        self.stamp("attn_compute")
+        return self.tp_reduce(out)
 
     def _attention(self, layer: int, x: torch.Tensor, w: Weights,
                    selected: torch.Tensor | slice | None = None) -> torch.Tensor:
@@ -1530,14 +1649,17 @@ class Layers:
         store = self.k("ds.store_cache@1")
         ratio = cfg.ratio(layer)
         if self.layout is None:
+            self.stamp("att:qkv")
             # A decode step attends in the caches: the token's own record goes into the ring first,
             # then its window is the ring's records at the positions up to its own, oldest first.
             store(kv, w["attn.kv_norm.weight"], eps, table, pos32, rd, ring.flatten(0, 1), step["ring_slot32"], self.win_fmt,
                   self.ring)
+            self.stamp("att:store")
             latents = chosen = chosen_cnt = None
             if ratio:
                 latents, chosen = self._compressed(layer, x, iq, w)
                 chosen_cnt = step.get(("chosen_cnt", ratio)) if self.mega_decode_attn.get(self.table, False) else None
+            self.stamp("att:compress_index")
             out = self.k("ds.cache_attn_out@1")(
                 q, table, pos32, rd, ring, step["window"], latents, chosen, sink, dim ** -0.5, cfg.o_groups,
                 w["attn.wo_a.weight"], w["attn.wo_b.weight"], w["attn.wo_b.scale"], w["attn.wo_b.packed"],
@@ -1816,11 +1938,28 @@ class Layers:
         cfg, step = self.cfg, self.step
         ratio, rd, h, d = cfg.ratio(layer), cfg.qk_rope_head_dim, cfg.index_n_heads, cfg.index_head_dim
         pos32 = step["pos32"]
-        q = iq.unflatten(-1, (h, d))
-        q_data, q_scales = self.k("ds.quant_index_q@1")(q, self.cos_sin(layer, pos32.device), pos32, rd)
+        if self.layout is None and not self.scored:  # every row's context fits the top-k: all of it, in order
+            step.pop(("_pre_idx_weights", layer), None)
+            lens32 = step.get(("lens32", ratio))
+            if lens32 is None:
+                lens32 = step["lens32", ratio] = ((pos32 + 1) // ratio).contiguous()
+            from models import ds1017_mono_triton
+
+            return ds1017_mono_triton.every_row(step["pages32"], lens32, entries, cfg.index_topk)[0]
         raw_w = step.pop(("_pre_idx_weights", layer), None)
         if raw_w is None:
             raw_w = self.k("ds.linear@1")(x, w["attn.indexer.weights_proj.weight"])
+        if self.layout is None and self.decode_index.usable(iq.device):
+            lens32 = step.get(("lens32", ratio))
+            if lens32 is None:
+                lens32 = step["lens32", ratio] = ((pos32 + 1) // ratio).contiguous()
+            table, _, picked = self.decode_index.choose(self, layer, ratio, iq, raw_w, keys, entries, lens32,
+                                                        step["pages32"], step.get("candidate_blocks"))
+            if picked is not None:
+                step["candidate_blocks"] = picked
+            return table
+        q = iq.unflatten(-1, (h, d))
+        q_data, q_scales = self.k("ds.quant_index_q@1")(q, self.cos_sin(layer, pos32.device), pos32, rd)
         weights = raw_w * (d ** -0.5 * h ** -0.5)
         source, uses = layer == cfg.candidate_source_layer_id, 0 <= cfg.candidate_source_layer_id < layer
         mode = "source" if source else "user" if uses else "dense"

@@ -37,6 +37,81 @@ def region(name: str) -> Any:
     return torch.profiler.record_function(name)
 
 
+class DecodeIndex:
+    """A decode step's indexer as SGLang's ROCm decode runs it, for the monokernel's steps (``Mono.select``) and the
+    layers' own (``Layers._index``): the scores of each row's latents up to its length only, the query's rotation
+    and FP4 quantization, the head weights' scale and the candidate blocks in the scores' kernel
+    (``ds1017_mono_triton.index_scores``), SGLang's candidate blocks (``select_candidate_blocks_hip``) and top-k
+    (``topk_transform_paged_hip``, the 512 best as cache rows). A captured step's width is the longest context's;
+    the kernels stop at each row's length, so the scores past it are never written nor read."""
+
+    def __init__(self) -> None:
+        self._topk: tuple[Any, Any] | None = None
+        self._usable: bool | None = None
+
+    def usable(self, device: torch.device) -> bool:
+        """On ROCm with SGLang's kernels at hand (``RSI_DECODE_INDEX=0``: never)."""
+        if self._usable is None:
+            self._usable = False
+            if device.type == "cuda" and torch.version.hip and os.environ.get("RSI_DECODE_INDEX", "1") == "1":
+                try:
+                    self.sglang_topk()
+                    self._usable = True
+                except ImportError:
+                    pass
+        return self._usable
+
+    def sglang_topk(self) -> tuple[Any, Any]:
+        """SGLang's ``select_candidate_blocks_hip`` and ``topk_transform_paged_hip``. Importing SGLang replaces
+        ``triton.next_power_of_2`` with a plain function (``srt/utils/triton_utils.py``), and a kernel that calls
+        it inside (aiter's ``mhc_fused_post_pre_delayed_rmsnorm``) no longer compiles: Triton's own is put back."""
+        if self._topk is None:
+            import triton  # pyright: ignore[reportMissingImports]
+
+            own = triton.next_power_of_2
+            try:
+                from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (  # pyright: ignore[reportMissingImports]
+                    select_candidate_blocks_hip,
+                    topk_transform_paged_hip,
+                )
+            finally:
+                triton.next_power_of_2 = own
+            self._topk = (select_candidate_blocks_hip, topk_transform_paged_hip)
+        return self._topk
+
+    def choose(self, L: Any, i: int, ratio: int, iq: torch.Tensor, raw_w: torch.Tensor, keys: torch.Tensor,
+               entries: int, lens: torch.Tensor, pages: torch.Tensor, candidates: torch.Tensor | None
+               ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Layer ``i``'s choice for its rows: ``iq`` ``[rows, heads * dim]`` its indexer's queries before rotation,
+        ``raw_w`` ``[rows, heads]`` its head weights before their scale, ``keys`` its index keys' pages, ``lens``
+        each row's latents, ``pages`` its pages, ``candidates`` the candidate source's blocks (a byte a block,
+        ``candidate_bitmap``) for the layers after it. Returns the table ``[rows, index_topk]`` int32 of cache
+        rows (-1 past the count), each row's count, and the candidate source's blocks (None elsewhere)."""
+        from models import ds1017_mono_triton
+
+        cfg = L.cfg
+        M, device = iq.shape[0], iq.device
+        h, d, rd, topk = cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim, cfg.index_topk
+        width = L.extent[ratio]
+        block = cfg.candidate_block_size
+        # every reader stops at the row's length: the width rounds up to whole rows of 16 bytes for the top-k, and
+        # of 4 candidate blocks' scores for the candidates' own top-k
+        scores = torch.empty((M, max(64, -(-width // 64) * 64)), dtype=torch.float32, device=device)  # an empty one: stride 1
+        users = 0 <= cfg.candidate_source_layer_id < i and candidates is not None
+        ds1017_mono_triton.index_scores(iq, raw_w, d ** -0.5 * h ** -0.5, L.cos_sin(i, device), L.step["pos32"][:M],
+                                        keys, entries, pages, lens, scores[:, :width], candidates if users else None,
+                                        block, rd)
+        width = scores.shape[1]
+        select_candidate_blocks_hip, topk_transform_paged_hip = self.sglang_topk()
+        chosen = None
+        if i == cfg.candidate_source_layer_id:
+            ids = select_candidate_blocks_hip(scores, lens, topk_blocks=cfg.candidate_topk_blocks, block_size=block).ids
+            chosen = ds1017_mono_triton.candidate_bitmap(ids, -(-width // block))
+        table = torch.empty((M, topk), dtype=torch.int32, device=device)
+        topk_transform_paged_hip(scores, lens, pages, table, entries, None)
+        return table, lens.clamp(max=topk), chosen
+
+
 class Mono:
     """One rank's monokernel launches and the layers' tensors they read."""
 
@@ -60,12 +135,11 @@ class Mono:
         self.timing = os.environ.get("RSI_MONO_TIMING") == "1" and not torch.cuda.is_current_stream_capturing()
         """Eager steps synchronized around each launch, the times printed (a diagnosis, not a mode to serve in)."""
         self.skip = set(filter(None, os.environ.get("RSI_MONO_SKIP", "").split(",")))
-        """``RSI_MONO_SKIP=select,engram,head,scores,compress``: leave those parts out (wrong tokens; a timing
+        """``RSI_MONO_SKIP=select,engram,head,compress``: leave those parts out (wrong tokens; a timing
         diagnosis of a captured step, where no profiler sees the kernels)."""
         self.profile_at = int(os.environ.get("RSI_MONO_PROFILE", "0"))
         """``RSI_MONO_PROFILE=n``: the n-th eager step's device kernels, summed by name, printed (a diagnosis)."""
         self.steps = 0
-        self._topk: tuple[Any, Any] | None = None
         self.capture: torch.Tensor | None = None
         """DSpark's captures ``[48, targets * dim]``: K1 writes each target layer's block."""
 
@@ -235,24 +309,6 @@ class Mono:
               pool["ik"], dest, "key", entries)
         return raw_w
 
-    def sglang_topk(self) -> tuple[Any, Any]:
-        """SGLang's ``select_candidate_blocks_hip`` and ``topk_transform_paged_hip``. Importing SGLang replaces
-        ``triton.next_power_of_2`` with a plain function (``srt/utils/triton_utils.py``), and a kernel that calls
-        it inside (aiter's ``mhc_fused_post_pre_delayed_rmsnorm``) no longer compiles: Triton's own is put back."""
-        if self._topk is None:
-            import triton  # pyright: ignore[reportMissingImports]
-
-            own = triton.next_power_of_2
-            try:
-                from sglang.kernels.ops.attention.dsv4.candidate_blocks_hip import (  # pyright: ignore[reportMissingImports]
-                    select_candidate_blocks_hip,
-                    topk_transform_paged_hip,
-                )
-            finally:
-                triton.next_power_of_2 = own
-            self._topk = (select_candidate_blocks_hip, topk_transform_paged_hip)
-        return self._topk
-
     def select(self, i: int, ratio: int, normed: torch.Tensor, qr: torch.Tensor, w: Weights
                ) -> tuple[torch.Tensor, torch.Tensor]:
         """An index source between K1 and K2, as SGLang's decode does it (``spec.py``'s ``_select``): a KV
@@ -268,7 +324,7 @@ class Mono:
 
         L = self.layers
         cfg, step = L.cfg, L.step
-        M, device = normed.shape[0], normed.device
+        M = normed.shape[0]
         source = cfg.kv_source(i)
         pool = L.kv.bind(source).buffers()
         entries = L.kv.page_size // ratio
@@ -289,36 +345,16 @@ class Mono:
         if not L.scored:  # every row's context fits the top-k: all of it, in order, unscored (``Layers.scored``)
             with region("mono.topk"):
                 return ds1017_mono_triton.every_row(pages, lens, entries, TOPK)
-        h, d, rd = cfg.index_n_heads, cfg.index_head_dim, cfg.qk_rope_head_dim
         with region("mono.index_q"):
             iq = L.k("ds.linear_fp8@1")(qr, w["attn.indexer.wq_b.weight"], w["attn.indexer.wq_b.scale"],
                                          w["attn.indexer.wq_b.packed"])
             if raw_w is None:
                 raw_w = L.k("ds.linear@1")(normed, w["attn.indexer.weights_proj.weight"])
-        width = L.extent[ratio]
-        block = cfg.candidate_block_size
-        # every reader stops at the row's length: the width rounds up to whole rows of 16 bytes for the top-k, and
-        # of 4 candidate blocks' scores for the candidates' own top-k
-        scores = torch.empty((M, max(64, -(-width // 64) * 64)), dtype=torch.float32, device=device)  # an empty one: stride 1
-        users = 0 <= cfg.candidate_source_layer_id < i and self.candidates is not None
         with region("mono.scores"):
-            if "scores" not in self.skip:
-                # the query's rotation and FP4 quantization, the head weights' scale and the candidate blocks in the
-                # scores' kernel (``ds1017_mono_triton.index_scores``)
-                ds1017_mono_triton.index_scores(iq, raw_w, d ** -0.5 * h ** -0.5, L.cos_sin(i, device), pos32,
-                                                pool["ik"], entries, pages, lens, scores[:, :width],
-                                                self.candidates if users else None, block, rd)
-        width = scores.shape[1]
-        select_candidate_blocks_hip, topk_transform_paged_hip = self.sglang_topk()
-        prof = region("mono.topk")
-        prof.__enter__()
-        if i == cfg.candidate_source_layer_id:
-            ids = select_candidate_blocks_hip(scores, lens, topk_blocks=cfg.candidate_topk_blocks, block_size=block).ids
-            self.candidates = ds1017_mono_triton.candidate_bitmap(ids, -(-width // block))
-        table = torch.empty((M, TOPK), dtype=torch.int32, device=device)
-        topk_transform_paged_hip(scores, lens, pages, table, entries, None)
-        count = lens.clamp(max=TOPK)
-        prof.__exit__(None, None, None)
+            table, count, candidates = L.decode_index.choose(L, i, ratio, iq, raw_w, pool["ik"], entries, lens, pages,
+                                                             self.candidates)
+        if candidates is not None:
+            self.candidates = candidates
         return table, count
 
     def forward(self, model: Any, input_ids: torch.Tensor, positions: torch.Tensor, last_index: torch.Tensor,
