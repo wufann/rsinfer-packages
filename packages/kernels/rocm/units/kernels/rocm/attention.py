@@ -111,9 +111,12 @@ def _cache_attn_kernel(Q, K, E, I, EI, L, EL, Acc, Max, Sum, Out, Sink,
                        KR: gl.constexpr, ER: gl.constexpr, KN: gl.constexpr, EN: gl.constexpr,
                        IS: gl.constexpr, EIS: gl.constexpr, NK: gl.constexpr, NE: gl.constexpr,
                        KFP4: gl.constexpr, EFP4: gl.constexpr, KBUFFER: gl.constexpr, EBUFFER: gl.constexpr,
-                       SPLITS: gl.constexpr, SCALE: gl.constexpr, BLOCK: gl.constexpr):
+                       SPLITS: gl.constexpr, SCALE: gl.constexpr, BLOCK: gl.constexpr,
+                       CS=None, POS=None, CSS: gl.constexpr = 0, ROTARY: gl.constexpr = 0):
     """Grid (tokens, splits, head groups of 16). Split ``s`` takes tiles ``s``, ``s + SPLITS``, ... of
-    each of the two lists (the window's records in ``K``, then the latents' in ``E``)."""
+    each of the two lists (the window's records in ``K``, then the latents' in ``E``). ``ROTARY``: the
+    queries' last ``ROTARY`` values rotated first by the token's position (``common.rope_fused``: the
+    table ``CS`` of cosines then sines, ``CSS`` apart, at ``POS``; fp32, rounded to bf16)."""
     t, split, hg = gl.program_id(0).to(gl.int64), gl.program_id(1), gl.program_id(2)
     MF: gl.constexpr = gl.amd.AMDMFMALayout(version=4, instr_shape=[16, 16, 16], transposed=True,
                                             warps_per_cta=[1, 4])
@@ -122,6 +125,19 @@ def _cache_attn_kernel(Q, K, E, I, EI, L, EL, Acc, Max, Sum, Out, Sink,
     hq = hg * 16 + gl.arange(0, 16, layout=gl.SliceLayout(1, QG))
     dq = gl.arange(0, 512, layout=gl.SliceLayout(0, QG))
     q = gl.load(Q + t * QS + hq[:, None] * QH + dq[None, :], hq[:, None] < H, 0)
+    if ROTARY > 0:
+        # (re, im) pairs: an even column re * cos - im * sin, an odd one re * sin + im * cos
+        partner = gl.load(Q + t * QS + hq[:, None] * QH + (dq ^ 1)[None, :], hq[:, None] < H, 0).to(gl.float32)
+        first = dq // 2 - (512 - ROTARY) // 2
+        rotated = first >= 0
+        pos = gl.load(POS + t).to(gl.int64)
+        cos = gl.load(CS + pos * CSS + first, rotated, 1.0)
+        sin = gl.load(CS + pos * CSS + ROTARY // 2 + first, rotated, 0.0)
+        odd = (dq % 2) == 1
+        qf = q.to(gl.float32)
+        turned = gl.where(odd[None, :], partner * sin[None, :] + qf * cos[None, :],
+                          qf * cos[None, :] - partner * sin[None, :])
+        q = gl.where(rotated[None, :], turned, qf).to(gl.bfloat16)
     q_dot = gl.convert_layout(q, gl.DotOperandLayout(0, MF, 8))
     h = hg * 16 + gl.arange(0, 16, layout=gl.SliceLayout(1, MF))
     d = gl.arange(0, 512, layout=gl.SliceLayout(0, MF))
@@ -189,11 +205,13 @@ def _combine_kernel(part_m, part_l, part_acc, sink_ptr, out_ptr, pm_stride_t, pm
 
 
 def cache_attn(q: torch.Tensor, window: torch.Tensor, window_idx: torch.Tensor, latents: torch.Tensor | None,
-               latent_idx: torch.Tensor | None, sink: torch.Tensor, scale: float) -> torch.Tensor:
+               latent_idx: torch.Tensor | None, sink: torch.Tensor, scale: float,
+               rope: tuple[torch.Tensor, torch.Tensor, int] | None = None) -> torch.Tensor:
     """``ds.cache_attn@1``: ``q`` ``[tokens, heads, 512]`` bf16 over the window's records ``window``
     (any shape ending in the record) at the rows ``window_idx`` ``[tokens, w]`` and the latents' records
     ``latents`` at ``latent_idx`` ``[tokens, k]``, ``-1`` none (anywhere in a list: every listed row is
-    read). ``[tokens, heads, 512]`` bf16."""
+    read). ``rope``: ``q`` before its rotation, and the table, positions and rotary width that rotate it
+    (``common.rope_fused``) in the kernel. ``[tokens, heads, 512]`` bf16."""
     tokens, heads, dim = q.shape
     assert dim == DIM and q.dtype == torch.bfloat16, (q.shape, q.dtype)
     if tokens == 0:
@@ -226,7 +244,8 @@ def cache_attn(q: torch.Tensor, window: torch.Tensor, window_idx: torch.Tensor, 
         QS=q.stride(0), QH=q.stride(1), H=heads, KR=k_rows.stride(0), ER=e_rows.stride(0),
         KN=k_rows.shape[0], EN=e_rows.shape[0], IS=idx.stride(0), EIS=e_idx.stride(0), NK=idx.shape[1], NE=extra,
         KFP4=False, EFP4=True, KBUFFER=k_rows.numel() < 2 ** 31, EBUFFER=e_rows.numel() < 2 ** 31,
-        SPLITS=splits, SCALE=scale, BLOCK=TILE, num_warps=4)
+        SPLITS=splits, SCALE=scale, BLOCK=TILE, num_warps=4,
+        **({} if rope is None else dict(CS=rope[0], POS=rope[1], CSS=rope[0].stride(0), ROTARY=rope[2])))
     if splits > 1:
         _combine_kernel[(tokens, heads)](
             maximum, total, acc, sink, out, maximum.stride(0), maximum.stride(1), acc.stride(0), acc.stride(1),

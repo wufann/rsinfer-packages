@@ -379,7 +379,7 @@ def _gate_topk_kernel(scores_ptr, bias_ptr, w_ptr, i_ptr, n, route_scale, stride
     for i in tl.static_range(TOPK):  # pyright: ignore[reportGeneralTypeIssues]
         best = tl.max(key, axis=0)
         at = tl.min(tl.where(key == best, e, N), axis=0)
-        tl.store(i_ptr + t * WIDTH + i, at.to(tl.int64))  # pyright: ignore[reportAttributeAccessIssue]
+        tl.store(i_ptr + t * WIDTH + i, at.to(i_ptr.dtype.element_ty))  # pyright: ignore[reportAttributeAccessIssue]
         picked = tl.where(e == at, i + 1, picked)
         key = tl.where(e == at, float("-inf"), key)
     total = tl.sum(tl.where(picked > 0, score, 0.0), axis=0)
@@ -389,7 +389,7 @@ def _gate_topk_kernel(scores_ptr, bias_ptr, w_ptr, i_ptr, n, route_scale, stride
             w = w / (total + 1e-20)  # pyright: ignore[reportOperatorIssue]
         tl.store(w_ptr + t * WIDTH + i, w * route_scale)
     if SHARED >= 0:
-        tl.store(i_ptr + t * WIDTH + TOPK, tl.full((), SHARED, tl.int64))
+        tl.store(i_ptr + t * WIDTH + TOPK, tl.full((), SHARED, i_ptr.dtype.element_ty))
         tl.store(w_ptr + t * WIDTH + TOPK, tl.full((), 1.0, tl.float32))
 
 
@@ -413,9 +413,10 @@ def add_round(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: int, route_scale: float,
-             shared_slot: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
+             shared_slot: int = -1, index_dtype: torch.dtype = torch.int64) -> tuple[torch.Tensor, torch.Tensor]:
     """The reference's gate, the experts tied at the ``topk``-th place taken by ``top``. ``shared_slot``: a last
-    choice of that slot with weight 1 (a shared expert among the routed ones)."""
+    choice of that slot with weight 1 (a shared expert among the routed ones). ``index_dtype``: the choices' (int32
+    as the MoE kernels read them: no conversion)."""
     rows = x.reshape(-1, x.shape[-1])
     parts = 1
     if (x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 and x.is_cuda and 0 < rows.shape[0] <= GATE_ROWS
@@ -439,7 +440,7 @@ def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: in
         # torch calls)
         width = topk + (shared_slot >= 0)
         weights = torch.empty((tokens, width), dtype=torch.float32, device=x.device)
-        indices = torch.empty((tokens, width), dtype=torch.int64, device=x.device)
+        indices = torch.empty((tokens, width), dtype=index_dtype, device=x.device)
         _gate_topk_kernel[(tokens,)](logits, bias.contiguous(), weights, indices, n, float(route_scale),
                                      logits.stride(-2), TOPK=topk,  # pyright: ignore[reportArgumentType]
                                      N=triton.next_power_of_2(n), LOGITS=True,  # pyright: ignore[reportArgumentType]

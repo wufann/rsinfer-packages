@@ -182,6 +182,7 @@ class FlyMoE:
     def __init__(self) -> None:
         self._workspaces: dict[tuple[torch.device, int], torch.Tensor] = {}
         self._small: Any = None
+        self._counts: dict[tuple[torch.device, int], torch.Tensor] = {}
 
     def mxfp8(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """FlyDSL's per-32 MXFP8 quantizer: e4m3 and e8m0 exponents per 32 (aiter's ``per_1x32``'s bits)."""
@@ -209,6 +210,15 @@ class FlyMoE:
                     triton.next_power_of_2 = own
         return self._small or None
 
+    def _count(self, device: torch.device, rows: int) -> torch.Tensor:
+        """``[rows]`` int32 on the device, made once outside a capture (a graph's warm-up makes it): no fill a call."""
+        held = self._counts.get((device, rows))
+        if held is None:
+            held = torch.full((1,), rows, dtype=torch.int32, device=device)
+            if not torch.cuda.is_current_stream_capturing():
+                self._counts[device, rows] = held
+        return held
+
     def _workspace(self, device: torch.device, size: int) -> torch.Tensor | None:
         if size == 0:
             return None
@@ -235,7 +245,7 @@ class FlyMoE:
         tiles = (MANY if (expected if expected is not None else rows) >= MANY_FROM
                  else SPLIT if w13.shape[1] <= 2 * SPLIT_INTER else FEW)
         bm = tiles.block_m
-        ids = ids.to(torch.int32).contiguous()
+        ids = ids if ids.dtype == torch.int32 and ids.is_contiguous() else ids.to(torch.int32).contiguous()
 
         # The sorting: each choice's row in blocks of one expert (aiter's _flydsl_moe_sorting sizes).
         blocks = -(-(rows * topk + slots * bm - topk) // bm)
@@ -292,8 +302,7 @@ class FlyMoE:
             expert_mask=expert_mask, topk_ids=ids, use_valid_token_count=num_local_tokens is not None)
 
         out = torch.empty((rows, dim), dtype=torch.bfloat16, device=device)
-        count = (num_local_tokens if num_local_tokens is not None
-                 else torch.full((1,), rows, dtype=torch.int32, device=device))
+        count = num_local_tokens if num_local_tokens is not None else self._count(device, rows)
         reduce_rows(per_choice, out, rows, topk, dim, expert_mask, ids, count)
         return out
 

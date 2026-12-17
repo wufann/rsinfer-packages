@@ -1414,8 +1414,11 @@ class Layers:
         else:
             local = self.linear(x, mine).contiguous()
         rows = local.shape[0]
-        every = torch.empty((self.tp * rows, part), dtype=local.dtype, device=local.device)
-        dist.all_gather_into_tensor(every, local, group=dg)
+        car = self._custom_ar(local.device)
+        every = car.custom_all_gather(local, 0) if car is not None and car.should_custom_ag(local) else None
+        if every is None:
+            every = torch.empty((self.tp * rows, part), dtype=local.dtype, device=local.device)
+            dist.all_gather_into_tensor(every, local, group=dg)
         return every.view(self.tp, rows, part).transpose(0, 1).reshape(rows, vocab)
 
     def norm(self, x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:

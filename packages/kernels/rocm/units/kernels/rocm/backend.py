@@ -28,7 +28,7 @@ from typing import Any
 import torch
 
 from kernels import ds1017_compose as compose
-from kernels.rocm import common, indexer
+from kernels.rocm import attention, common, indexer
 from kernels.rocm.common import BLOCK, rows_of
 
 Gemm = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
@@ -206,8 +206,13 @@ class Backend:
                        wo_a: torch.Tensor, wo_b: torch.Tensor, so_b: torch.Tensor, po_b: torch.Tensor,
                        window_cnt: torch.Tensor | None = None, latent_cnt: torch.Tensor | None = None) -> torch.Tensor:
         """``compose.cache_attn_out`` with this backend's ``attn_out``."""
-        o = common.cache_attn(common.rope_fused(q, cos_sin, positions, rotary), window, window_idx, latents,
-                              latent_idx, sink, scale)
+        if q.dtype == torch.bfloat16 and q.shape[-1] == attention.DIM and rotary:
+            # the queries' rotation in the attention kernel (the same bits as rope_fused before it)
+            o = attention.cache_attn(q if q.stride(-1) == 1 else q.contiguous(), window, window_idx, latents,
+                                     latent_idx, sink.contiguous(), scale, (cos_sin, positions, rotary))
+        else:
+            o = common.cache_attn(common.rope_fused(q, cos_sin, positions, rotary), window, window_idx, latents,
+                                  latent_idx, sink, scale)
         return self.attn_out(o, cos_sin, positions, rotary, groups, wo_a, wo_b, so_b, po_b)
 
     def sparse_attn_out(self, q: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int,
@@ -407,9 +412,9 @@ class MoriEP:
             if w13.shape[0] == gate_weight.shape[0] + 1:
                 # the shared expert fused (dsv4.shared_fused): the stacks' last slot, every token's last choice
                 weights, indices = common.moe_gate(x, gate_bf16, gate_bias, topk, route_scale,
-                                                   shared_slot=gate_weight.shape[0])
+                                                   shared_slot=gate_weight.shape[0], index_dtype=torch.int32)
                 return b.experts(x, weights, indices, w13, p13, w2, p2, limit, expected=x.shape[0])
-            weights, indices = common.moe_gate(x, gate_bf16, gate_bias, topk, route_scale)
+            weights, indices = common.moe_gate(x, gate_bf16, gate_bias, topk, route_scale, index_dtype=torch.int32)
             routed = b.experts(x, weights, indices, w13, p13, w2, p2, limit, expected=x.shape[0])
             return common.add_round(routed, b.shared_expert(x, sw13, ss13, sp13, sw2, ss2, sp2, limit))
         if group.size == 1 or x.dtype != torch.bfloat16:
