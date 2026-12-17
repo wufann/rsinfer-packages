@@ -136,9 +136,12 @@ def _rope_kernel(x_ptr, y_ptr, cs_ptr, pos_ptr, inner, stride_t, stride_i, strid
 
 @triton.jit
 def _unrope_quant_kernel(x_ptr, y_ptr, cs_ptr, pos_ptr, inner, stride_t, stride_i, stride_cs,
-                         D: tl.constexpr, ROTARY: tl.constexpr, INNER: tl.constexpr):
+                         D: tl.constexpr, ROTARY: tl.constexpr, INNER: tl.constexpr, s_ptr=None,
+                         FP8: tl.constexpr = False):
     """``_rope_kernel``'s inverse rotation rounded to ``y``'s dtype, then ``_fake_quant_fp8_kernel``'s
-    quantization of each 32 values (``D`` a multiple of 32: no block crosses a row), in one pass."""
+    quantization of each 32 values (``D`` a multiple of 32: no block crosses a row), in one pass. ``FP8``:
+    ``y`` takes the e4m3 values and ``s`` the ue8m0 exponents (``quant_fp8``'s) ``[tokens, inner, D / 32]``,
+    ``x``'s strides."""
     t = tl.program_id(0)
     rows = tl.program_id(1) * INNER + tl.arange(0, INNER)
     pair = tl.arange(0, D // 2)
@@ -153,15 +156,22 @@ def _unrope_quant_kernel(x_ptr, y_ptr, cs_ptr, pos_ptr, inner, stride_t, stride_
     re, im = tl.split(v.reshape(INNER, D // 2, 2))
     new_re = tl.where(rotated[None, :], re * cos[None, :] - im * sin[None, :], re)
     new_im = tl.where(rotated[None, :], re * sin[None, :] + im * cos[None, :], im)
-    r = tl.join(new_re, new_im).reshape(INNER, D).to(y_ptr.dtype.element_ty).to(tl.float32)
+    r = tl.join(new_re, new_im).reshape(INNER, D).to(x_ptr.dtype.element_ty).to(tl.float32)
     blocks = r.reshape(INNER * D // 32, 32)
     amax = tl.maximum(tl.max(tl.abs(blocks), axis=1), 1e-4)
     bits = (amax * (1.0 / 448.0)).to(tl.int32, bitcast=True)
     exponent = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
     scale = (exponent << 23).to(tl.float32, bitcast=True)
-    q = tl.clamp(blocks / scale[:, None], -448.0, 448.0).to(tl.float8e4nv).to(tl.float32)
-    out = (q * scale[:, None]).reshape(INNER, D)
-    tl.store(y_ptr + offs, out.to(y_ptr.dtype.element_ty), mask=keep)
+    if FP8:
+        q8 = tl.clamp(blocks / scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(y_ptr + offs, q8.reshape(INNER, D), mask=keep)
+        g = tl.arange(0, D // 32)
+        tl.store(s_ptr + t * (stride_t // 32) + rows[:, None] * (stride_i // 32) + g[None, :],
+                 exponent.reshape(INNER, D // 32).to(tl.uint8), mask=keep)
+    else:
+        q = tl.clamp(blocks / scale[:, None], -448.0, 448.0).to(tl.float8e4nv).to(tl.float32)
+        out = (q * scale[:, None]).reshape(INNER, D)
+        tl.store(y_ptr + offs, out.to(y_ptr.dtype.element_ty), mask=keep)
 
 
 @triton.jit
@@ -487,6 +497,21 @@ def unrope_quant(x: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor
         rows, out, cos_sin, positions, inner, rows.stride(0), rows.stride(1), cos_sin.stride(0),
         D=d, ROTARY=rotary, INNER=block)  # pyright: ignore[reportArgumentType]
     return out
+
+
+def unrope_quant_fp8(x: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int
+                     ) -> tuple[torch.Tensor, torch.Tensor]:
+    """``unrope_quant`` as ``quant_fp8`` holds it: the e4m3 values ``[tokens, heads, D]`` and the ue8m0
+    exponents ``[tokens, heads, D / 32]``."""
+    t, inner, d = x.shape
+    rows = x.contiguous()
+    q = torch.empty(rows.shape, dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty((t, inner, d // BLOCK), dtype=torch.uint8, device=x.device)
+    block = min(4, triton.next_power_of_2(inner))
+    _unrope_quant_kernel[(t, triton.cdiv(inner, block))](
+        rows, q, cos_sin, positions, inner, rows.stride(0), rows.stride(1), cos_sin.stride(0),
+        D=d, ROTARY=rotary, INNER=block, s_ptr=s, FP8=True)  # pyright: ignore[reportArgumentType]
+    return q, s
 
 
 def rotate(x: torch.Tensor, freqs: torch.Tensor, rotary: int, inverse: bool = False) -> torch.Tensor:

@@ -29,12 +29,14 @@ the backend ``aiter`` runs too) with the five library kernels they take from Fly
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 from aiter.ops.flydsl import moe_kernels
+from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import run_bmm_a8w8_mxfp8_gfx950
 from aiter.ops.flydsl.gemm_a8w8_mxfp8 import run_gemm_a8w8_mxfp8
 from aiter.ops.flydsl.kernels.mega_moe.quant import mxfp4_moe_scale_sort, per_1x32_mx_quant
 from aiter.ops.flydsl.kernels.moe_sorting_kernel import moe_sorting_flydsl, moe_sorting_get_workspace_size
@@ -83,8 +85,11 @@ rows are as many or more (the last past them)."""
 
 
 DECODE_TILES: Mapping[tuple[int, int], tuple[tuple[int, str], ...]] = MappingProxyType({
-    # A rank's part of DS 1017's dense shapes under TP2 (wq_b, wo_b, the shared expert's w13 and w2), at a
-    # decode step's rows: as ``GEMM_TILES`` (agentx/tune_flydsl_gemm.py, MI355X, 2026-12-17).
+    # wq_a over wkv (``Backend.stacked_rows``), and a rank's part of DS 1017's dense shapes under TP2 (wq_b, wo_b,
+    # the shared expert's w13 and w2), at a decode step's rows: as ``GEMM_TILES`` (agentx/tune_flydsl_gemm.py, MI355X, 2026-12-17).
+    (1792, 5120): ((1, "16x16x512_F8_F8_B16_w4_x0_sk5_fsk_pf_nt"), (8, "16x16x512_F8_F8_B16_w4_x4_sk5_fsk_pf_nt"),
+                   (16, "16x16x512_F8_F8_B16_w0_x4_sk5_fsk_pf_nt"), (32, "32x64x512_F8_F8_B16_w0_x0_sk5_fsk_pf_nt"),
+                   (64, "64x32x256_F8_F8_B16_w0_x0_sk4_fsk_pf_nt")),
     (16384, 1280): ((1, "16x32x256_F8_F8_B16_w4_x0_sk1_pf_nt"), (8, "16x32x256_F8_F8_B16_w4_x0_sk1_pf_nt"),
                     (16, "16x32x256_F8_F8_B16_w0_x0_sk1_pf_nt"), (32, "48x32x256_F8_F8_B16_w0_x0_sk1_pf_nt"),
                     (64, "64x32x256_F8_F8_B16_w0_x0_sk1_pf_nt")),
@@ -175,11 +180,33 @@ class FlyMoE:
 
     def __init__(self) -> None:
         self._workspaces: dict[tuple[torch.device, int], torch.Tensor] = {}
+        self._small: Any = None
 
     def mxfp8(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """FlyDSL's per-32 MXFP8 quantizer: e4m3 and e8m0 exponents per 32 (aiter's ``per_1x32``'s bits)."""
         q, s = per_1x32_mx_quant(x.contiguous(), "fp8")
         return q, s.view(E8M0)
+
+    def _small_sort(self) -> tuple[Any, Any] | None:
+        """SGLang's one-launch sorting for a few choices (``moe_sorting_small``: whether it takes them, and the
+        sort with the MXFP8 quantization and the scale sort; the layouts of aiter's, the same bits as the three
+        launches here), or None without SGLang (``RSI_SMALL_SORT=0``: never). Importing SGLang replaces
+        ``triton.next_power_of_2``: Triton's own is put back."""
+        if self._small is None:
+            self._small = False
+            if os.environ.get("RSI_SMALL_SORT", "1") == "1":
+                import triton
+
+                own = triton.next_power_of_2
+                try:
+                    from sglang.kernels.ops.moe import moe_sorting_small
+
+                    self._small = (moe_sorting_small._small_sort_supported, moe_sorting_small._run_small_sort)
+                except ImportError:
+                    pass
+                finally:
+                    triton.next_power_of_2 = own
+        return self._small or None
 
     def _workspace(self, device: torch.device, size: int) -> torch.Tensor | None:
         if size == 0:
@@ -201,8 +228,7 @@ class FlyMoE:
         rows, dim = x.shape
         if rows == 0:
             return x.new_zeros(x.shape, dtype=torch.bfloat16)
-        if scales is None:
-            x, scales = self.mxfp8(x.to(torch.bfloat16))
+        unquantized = x.to(torch.bfloat16).contiguous() if scales is None else None
         device, topk, experts = x.device, ids.shape[1], w13.shape[0]
         slots = expert_mask.numel() if expert_mask is not None else experts
         tiles = (MANY if (expected if expected is not None else rows) >= MANY_FROM
@@ -217,11 +243,23 @@ class FlyMoE:
         sorted_experts = torch.empty(blocks, dtype=torch.int32, device=device)
         valid = torch.empty(2, dtype=torch.int32, device=device)
         nothing = torch.empty((0, 0), dtype=torch.bfloat16, device=device)  # no output to zero: stage 2 writes per choice
-        moe_sorting_flydsl(ids, weights.float().contiguous(), sorted_ids, sorted_weights, sorted_experts, valid,
-                           nothing, slots, bm, expert_mask, num_local_tokens,
-                           self._workspace(device, moe_sorting_get_workspace_size(rows, slots, topk, bm)))
-        x_scales = torch.empty((-(-blocks * bm // 32) * 32, -(-(dim // 32) // 8) * 8), dtype=torch.uint8, device=device)
-        mxfp4_moe_scale_sort(x_scales, scales, sorted_ids, valid, rows, dim)
+        small = (self._small_sort() if unquantized is not None and expert_mask is None and num_local_tokens is None
+                 else None)
+        if small is not None and small[0](ids, bm, None, None, slots, True):
+            # a decode step's sorting, quantization and scale sort in one launch (SGLang's)
+            x, x_scales = small[1](ids, weights.float().contiguous(), sorted_ids, sorted_weights, sorted_experts, valid,
+                                   nothing, bm, unquantized, slots)
+            x_scales = x_scales.view(torch.uint8)
+        else:
+            if unquantized is not None:
+                x, scales = self.mxfp8(unquantized)
+            assert scales is not None
+            moe_sorting_flydsl(ids, weights.float().contiguous(), sorted_ids, sorted_weights, sorted_experts, valid,
+                               nothing, slots, bm, expert_mask, num_local_tokens,
+                               self._workspace(device, moe_sorting_get_workspace_size(rows, slots, topk, bm)))
+            x_scales = torch.empty((-(-blocks * bm // 32) * 32, -(-(dim // 32) // 8) * 8), dtype=torch.uint8,
+                                   device=device)
+            mxfp4_moe_scale_sort(x_scales, scales, sorted_ids, valid, rows, dim)
 
         p1 = moe_kernels.get_flydsl_kernel_params(tiles.stage1)
         assert p1 is not None
@@ -255,6 +293,8 @@ class FlyMoE:
 
 def backend(moe: FlyMoE) -> Backend:
     """The DS 1017 definitions on FlyDSL's kernels (``moe`` the unit instance's routed experts)."""
-    return Backend(gemm=gemm_fp8, sparse_attn=sparse_mla.sparse_attn, hc_seam=mhc_seam, mxfp8=moe.mxfp8,
-                   experts=moe)
+    b = Backend(gemm=gemm_fp8, sparse_attn=sparse_mla.sparse_attn, hc_seam=mhc_seam, mxfp8=moe.mxfp8, experts=moe)
+    b.stacked_rows = True  # preshuffled in 16-row tiles, the scales a row a weight row (formats.row_scales)
+    b.bmm_fp8 = run_bmm_a8w8_mxfp8_gfx950
+    return b
 

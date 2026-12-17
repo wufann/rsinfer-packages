@@ -39,6 +39,8 @@ PURE = ("fake_quant_fp8", "fake_quant_fp4", "linear", "grouped_linear", "index_s
 """The definitions both backends run as ``common`` has them."""
 
 STEP_ROWS = 256
+STACKED_ROWS = 64
+"""Up to how many rows ``attn_qkv`` stacks ``wq_a`` and ``wkv`` (a decode step's: one launch less)."""
 """From how many rows of a rank in a step ``MoriEP.moe`` runs the shared expert beside the exchange
 (a prefill's); fewer (a decode step's) in line."""
 
@@ -59,6 +61,15 @@ class Backend:
                  mxfp8: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
                  experts: Callable[..., torch.Tensor]) -> None:
         self.gemm, self.sparse_attn, self.hc_seam, self.mxfp8, self.experts = gemm, sparse_attn, hc_seam, mxfp8, experts
+        self.stacked_rows = False
+        """``gemm`` reads two weights' rows stacked as one weight (theirs and their packed scales one after the
+        other): a decode step's ``wq_a`` and ``wkv`` in one GEMM (``attn_qkv``)."""
+        self._stacked: dict[tuple[Any, ...], tuple[tuple[int, ...], torch.Tensor, torch.Tensor]] = {}
+        self.bmm_fp8: Callable[..., torch.Tensor] | None = None
+        """A batched MXFP8 GEMM over (16, 16)-preshuffled weights with 32 x 32 block scales, its output
+        quantized as ``quant_fp8`` in its epilogue (FlyDSL's ``run_bmm_a8w8_mxfp8_gfx950``): ``wo_a`` in FP8
+        (``attn_out``)."""
+        self._wo_a: dict[tuple[Any, ...], tuple[int, torch.Tensor, torch.Tensor]] = {}
         for name in PURE:
             setattr(self, name, getattr(common, name))
         self.pieces = compose.Pieces(rms_norm=common.rms_norm, rotate=common.rotate,
@@ -95,8 +106,13 @@ class Backend:
             return compose.attn_qkv(self.pieces, x, wq_a, sq_a, pq_a, wkv, skv, pkv, q_norm, eps, wq_b, sq_b, pq_b,
                                     iwq_b, isq_b, ipq_b, heads, head_dim)
         q8, s8 = common.quant_fp8(rows)
-        qr = self.gemm(q8, s8, wq_a, sq_a, pq_a)
-        kv = self.gemm(q8, s8, wkv, skv, pkv)
+        if self.stacked_rows and rows.shape[0] <= STACKED_ROWS:
+            w, p = self._stack(wq_a, pq_a, wkv, pkv)
+            both = self.gemm(q8, s8, w, sq_a, p)  # the consumers read rows by their stride
+            qr, kv = both[:, :wq_a.shape[0]], both[:, wq_a.shape[0]:]
+        else:
+            qr = self.gemm(q8, s8, wq_a, sq_a, pq_a)
+            kv = self.gemm(q8, s8, wkv, skv, pkv)
         r8, rs8 = common.rms_quant(qr, q_norm, eps)
         q = self.gemm(r8, rs8, wq_b, sq_b, pq_b).unflatten(-1, (heads, head_dim))
         iq = (self.gemm(r8, rs8, iwq_b, isq_b, ipq_b)
@@ -115,6 +131,45 @@ class Backend:
         aq, as_ = common.swiglu_quant(self.gemm(q, s, w13, s13, p13), limit)
         return self.gemm(aq, as_, w2, s2, p2).view(*x.shape[:-1], w2.shape[0]).to(x.dtype)
 
+    def _fp8_wo_a(self, wo_a: torch.Tensor, groups: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``wo_a`` ``[groups * rank, K]`` bf16 as ``bmm_fp8`` reads it: e4m3 ``[groups, rank, K]`` in the
+        (16, 16) preshuffle and the E8M0 codes of its 32 x 32 blocks ``[groups, rank / 32, K / 32]``; None if
+        the weight is not MXFP8 at 32 x 32 blocks to the bit (a checkpoint's FP8 weight dequantized). Made
+        once a load of the weight (its storage and version)."""
+        key = (wo_a.data_ptr(), wo_a.shape, groups)
+        hit = self._wo_a.get(key)
+        if hit is None or hit[0] != wo_a._version:
+            n, k = wo_a.shape
+            with torch.inference_mode(False):
+                blocks = wo_a.detach().float().view(n // 32, 32, k // 32, 32)
+                amax = blocks.abs().amax(dim=(1, 3))
+                e = torch.ceil(torch.log2(amax.clamp_min(2.0 ** -126) / 448.0)).clamp(-127, 127)
+                scale = torch.exp2(e)[:, None, :, None]
+                q = (blocks / scale).to(torch.float8_e4m3fn)
+                if not torch.equal((q.float() * scale).to(wo_a.dtype), wo_a.detach().view(n // 32, 32, k // 32, 32)):
+                    self._wo_a[key] = (wo_a._version, torch.empty(0), torch.empty(0))
+                    return None
+                q = q.view(n, k).view(n // 16, 16, k // 32, 2, 16).permute(0, 2, 3, 1, 4).reshape(n, k)
+                codes = (e + 127).to(torch.uint8).view(groups, n // groups // 32, k // 32)
+                hit = self._wo_a[key] = (wo_a._version, q.view(groups, n // groups, k).contiguous(),
+                                         codes.contiguous().view(torch.float8_e8m0fnu))
+        return (hit[1], hit[2]) if hit[1].numel() else None
+
+    def _stack(self, w1: torch.Tensor, p1: torch.Tensor, w2: torch.Tensor, p2: torch.Tensor
+               ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``w1`` over ``w2`` and their packed scales so (``stacked_rows``), made once a load of the weights
+        (their storage and version: a reload in place makes them again)."""
+        parts = (w1, p1, w2, p2)
+        key = tuple((t.data_ptr(), t.shape) for t in parts)
+        vers = tuple(t._version for t in parts)
+        hit = self._stacked.get(key)
+        if hit is None or hit[0] != vers:
+            with torch.inference_mode(False):
+                w = torch.cat([w1.detach(), w2.detach()]).contiguous()
+                p = torch.cat([p1.detach().reshape(-1), p2.detach().reshape(-1)]).contiguous()
+            hit = self._stacked[key] = (vers, w, p)
+        return hit[1], hit[2]
+
     def attn_out(self, o: torch.Tensor, cos_sin: torch.Tensor, positions: torch.Tensor, rotary: int, groups: int,
                  wo_a: torch.Tensor, wo_b: torch.Tensor, so_b: torch.Tensor, po_b: torch.Tensor) -> torch.Tensor:
         """``compose.attn_out`` with the inverse rotation and the FP8 rounding in one kernel
@@ -125,6 +180,19 @@ class Backend:
         if t == 0 or o.dtype != torch.bfloat16 or d < BLOCK or d & (d - 1) or o.shape[1] % groups:
             return compose.attn_out(self.pieces, common.grouped_linear, o, cos_sin, positions, rotary, groups, wo_a,
                                     wo_b, so_b, po_b)
+        if self.bmm_fp8 is not None and wo_a.dtype == torch.bfloat16:
+            fp8 = self._fp8_wo_a(wo_a, groups)
+            if fp8 is not None:
+                # wo_a's products in FP8 (the bf16 weight is MXFP8 to the bit), wo_b's input quantized in the
+                # GEMM's epilogue
+                wq, ws = fp8
+                xq, xs = common.unrope_quant_fp8(o, cos_sin, positions, rotary)
+                rank = wo_a.shape[0] // groups
+                y = torch.empty((t, groups, rank), dtype=torch.float8_e4m3fn, device=o.device)
+                ys = torch.empty((t, groups * rank // BLOCK), dtype=torch.uint8, device=o.device)
+                self.bmm_fp8(xq.view(t, groups, -1), wq, xs.view(t, groups, -1).view(torch.float8_e8m0fnu), ws, y,
+                             y_scale_out=ys.view(torch.float8_e8m0fnu))
+                return self.gemm(y.view(t, -1), ys, wo_b, so_b, po_b).to(o.dtype)
         x = common.unrope_quant(o, cos_sin, positions, rotary)
         y = common.grouped_linear(x.view(t, groups, -1), wo_a.view(groups, wo_a.shape[0] // groups, -1))
         if y.stride(-1) != 1 or y.shape[-1] % BLOCK:
