@@ -347,6 +347,8 @@ class Layers:
         variants (``graph_variants``)."""
         self._recording: bool | None = None
         self._car: Any = None
+        self._head16: tuple[tuple[int, int], torch.Tensor | None] | None = None
+        """This rank's share of the head in bf16 (``head``), for which weight (its address and version)."""
         self._engram_qk: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.stamps: Any = None
         """``RSI_STAMPS=n``: the device clock between the step's parts (``ds1017_mono_triton.Stamps``, a diagnosis)."""
@@ -1394,7 +1396,23 @@ class Layers:
         import torch.distributed as dist
 
         part = vocab // self.tp
-        local = self.linear(x, weight[self.group.rank * part:(self.group.rank + 1) * part]).contiguous()
+        mine = weight[self.group.rank * part:(self.group.rank + 1) * part]
+        if x.dtype == torch.bfloat16 and weight.dtype == torch.float32:
+            # the checkpoint's head is bf16 (kept as fp32): its bf16 copy and an fp32 product give the same sums
+            # off half the bytes and on the bf16 MFMAs
+            key = (weight.data_ptr(), weight._version)
+            if self._head16 is None or self._head16[0] != key:
+                with torch.inference_mode(False):
+                    copy = mine.detach().to(torch.bfloat16)
+                if not torch.equal(copy.float(), mine):
+                    copy = None
+                self._head16 = (key, copy)
+            if self._head16[1] is not None:
+                local = torch.mm(x, self._head16[1].t(), out_dtype=torch.float32)
+            else:
+                local = self.linear(x, mine).contiguous()
+        else:
+            local = self.linear(x, mine).contiguous()
         rows = local.shape[0]
         every = torch.empty((self.tp * rows, part), dtype=local.dtype, device=local.device)
         dist.all_gather_into_tensor(every, local, group=dg)
