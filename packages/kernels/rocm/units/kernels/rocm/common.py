@@ -334,19 +334,43 @@ def engram_gate(x: torch.Tensor, kv: torch.Tensor, q_weight: torch.Tensor, k_wei
     return (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(x.dtype)
 
 
+GATE_ROWS, GATE_SPLITS = 256, 10
+"""Up to how many rows ``moe_gate`` takes the split GEMV (``_gate_partial_kernel``), and in how many parts of K."""
+
+
+@triton.jit
+def _gate_partial_kernel(x_ptr, w_ptr, out_ptr, m, n, k, KS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                         BK: tl.constexpr):
+    """The gate's products ``x @ w.T`` over the ``KS`` columns of split ``program_id(2)``: fp32 partial sums
+    ``[splits, m, n]`` (``_gate_topk_kernel`` adds them up in split order)."""
+    pn, pm, ps = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    rm = pm * BM + tl.arange(0, BM)
+    rn = pn * BN + tl.arange(0, BN)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(ps * KS, ps * KS + KS, BK):
+        rk = k0 + tl.arange(0, BK)
+        a = tl.load(x_ptr + rm[:, None] * k + rk[None, :], mask=rm[:, None] < m, other=0.0)
+        b = tl.load(w_ptr + rn[:, None] * k + rk[None, :], mask=rn[:, None] < n, other=0.0)
+        acc += tl.dot(a, tl.trans(b))
+    tl.store(out_ptr + (ps * m + rm[:, None]) * n + rn[None, :], acc, mask=(rm[:, None] < m) & (rn[None, :] < n))
+
+
 @triton.jit
 def _gate_topk_kernel(scores_ptr, bias_ptr, w_ptr, i_ptr, n, route_scale, stride_s, TOPK: tl.constexpr,
                       N: tl.constexpr, LOGITS: tl.constexpr, SHARED: tl.constexpr = -1,
-                      WIDTH: tl.constexpr = 0):
+                      WIDTH: tl.constexpr = 0, PARTS: tl.constexpr = 1, stride_part=0):
     """One program a token: the ``TOPK`` largest ``scores + bias``, ties to the lower index (as a stable
     descending sort), in that order; their scores normalized to sum 1 (plus 1e-20) times ``route_scale``.
     ``LOGITS``: ``scores_ptr`` holds the logits, and the scores are ``sqrt(softplus(logits))`` (torch's
     ``softplus``: the logit itself above 20). ``SHARED`` (at least 0): a last choice of that slot, weight 1
-    (a shared expert among the routed ones). ``WIDTH``: a row's choices (``TOPK``, or one more)."""
+    (a shared expert among the routed ones). ``WIDTH``: a row's choices (``TOPK``, or one more). ``PARTS``:
+    the logits as that many partial sums ``stride_part`` apart, added in order."""
     t = tl.program_id(0)
     e = tl.arange(0, N)
     inside = e < n
     score = tl.load(scores_ptr + t * stride_s + e, mask=inside, other=0.0)
+    for part in tl.static_range(1, PARTS):  # pyright: ignore[reportGeneralTypeIssues]
+        score += tl.load(scores_ptr + part * stride_part + t * stride_s + e, mask=inside, other=0.0)
     if LOGITS:
         softplus = tl.where(score > 20.0, score, tl.extra.hip.libdevice.log1p(tl.extra.hip.libdevice.exp(score)))
         score = tl.sqrt_rn(softplus)
@@ -392,12 +416,24 @@ def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: in
              shared_slot: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
     """The reference's gate, the experts tied at the ``topk``-th place taken by ``top``. ``shared_slot``: a last
     choice of that slot with weight 1 (a shared expert among the routed ones)."""
-    if x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+    rows = x.reshape(-1, x.shape[-1])
+    parts = 1
+    if (x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16 and x.is_cuda and 0 < rows.shape[0] <= GATE_ROWS
+            and rows.shape[1] % (GATE_SPLITS * 256) == 0 and bias.dtype == torch.float32 and weight.shape[0] <= 1024
+            and topk <= 16):
+        # a decode step's few rows: the products split over K in ``GATE_SPLITS`` parts (many workgroups for a
+        # GEMV), which the choice's kernel adds up in order (as an fp32 GEMM would, in another order)
+        parts, (m, k), nexp = GATE_SPLITS, rows.shape, weight.shape[0]
+        logits = torch.empty((parts, m, nexp), dtype=torch.float32, device=x.device)
+        _gate_partial_kernel[(triton.cdiv(nexp, 16), triton.cdiv(m, 16), parts)](
+            rows.contiguous(), weight.contiguous(), logits, m, nexp, k, KS=k // parts, BM=16, BN=16, BK=256,
+            num_warps=4)
+    elif x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
         # bf16 x bf16 products are exact in fp32: the fp32 GEMM's sums, without an fp32 copy of the weight
-        logits = torch.mm(x.reshape(-1, x.shape[-1]), weight.t(), out_dtype=torch.float32)
+        logits = torch.mm(rows, weight.t(), out_dtype=torch.float32)
     else:
         logits = F.linear(x.float(), weight.float())
-    tokens, n = logits.shape
+    tokens, n = logits.shape[-2:]
     if 0 < tokens and n <= 1024 and topk <= 16 and bias.dtype == torch.float32:
         # The scores, the choice, the gather and the normalization in one kernel (softplus, sqrt, a sort and four
         # torch calls)
@@ -405,9 +441,10 @@ def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: in
         weights = torch.empty((tokens, width), dtype=torch.float32, device=x.device)
         indices = torch.empty((tokens, width), dtype=torch.int64, device=x.device)
         _gate_topk_kernel[(tokens,)](logits, bias.contiguous(), weights, indices, n, float(route_scale),
-                                     logits.stride(0), TOPK=topk,  # pyright: ignore[reportArgumentType]
+                                     logits.stride(-2), TOPK=topk,  # pyright: ignore[reportArgumentType]
                                      N=triton.next_power_of_2(n), LOGITS=True,  # pyright: ignore[reportArgumentType]
-                                     SHARED=shared_slot, WIDTH=width,  # pyright: ignore[reportArgumentType]
+                                     SHARED=shared_slot, WIDTH=width, PARTS=parts,  # pyright: ignore[reportArgumentType]
+                                     stride_part=tokens * n if parts > 1 else 0,
                                      enable_fp_fusion=False)  # torch's softplus to the bit: no fused multiply-adds
         return weights, indices
     if shared_slot >= 0:

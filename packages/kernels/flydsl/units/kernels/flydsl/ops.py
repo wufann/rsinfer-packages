@@ -36,6 +36,7 @@ from typing import Any, NamedTuple
 
 import torch
 from aiter.ops.flydsl import moe_kernels
+from aiter.ops.quant import fused_dynamic_mx_quant_moe_sort_hip
 from aiter.ops.flydsl.batched_gemm_a8w8_gfx950 import run_bmm_a8w8_mxfp8_gfx950
 from aiter.ops.flydsl.gemm_a8w8_mxfp8 import run_gemm_a8w8_mxfp8
 from aiter.ops.flydsl.kernels.mega_moe.quant import mxfp4_moe_scale_sort, per_1x32_mx_quant
@@ -251,15 +252,21 @@ class FlyMoE:
                                    nothing, bm, unquantized, slots)
             x_scales = x_scales.view(torch.uint8)
         else:
-            if unquantized is not None:
-                x, scales = self.mxfp8(unquantized)
-            assert scales is not None
             moe_sorting_flydsl(ids, weights.float().contiguous(), sorted_ids, sorted_weights, sorted_experts, valid,
                                nothing, slots, bm, expert_mask, num_local_tokens,
                                self._workspace(device, moe_sorting_get_workspace_size(rows, slots, topk, bm)))
             x_scales = torch.empty((-(-blocks * bm // 32) * 32, -(-(dim // 32) // 8) * 8), dtype=torch.uint8,
                                    device=device)
-            mxfp4_moe_scale_sort(x_scales, scales, sorted_ids, valid, rows, dim)
+            if unquantized is not None and dim % 256 == 0 and os.environ.get("RSI_FUSED_QSORT", "1") == "1":
+                # the quantization and the scale sort in one launch (aiter's; the same bits as the two)
+                x = torch.empty((rows, dim), dtype=torch.float8_e4m3fn, device=device)
+                fused_dynamic_mx_quant_moe_sort_hip(x, x_scales.view(E8M0), unquantized, sorted_ids, valid, rows, bm,
+                                                    rows * topk)
+            else:
+                if unquantized is not None:
+                    x, scales = self.mxfp8(unquantized)
+                assert scales is not None
+                mxfp4_moe_scale_sort(x_scales, scales, sorted_ids, valid, rows, dim)
 
         p1 = moe_kernels.get_flydsl_kernel_params(tiles.stage1)
         assert p1 is not None
