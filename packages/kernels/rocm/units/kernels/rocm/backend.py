@@ -403,6 +403,11 @@ class MoriEP:
         if group.size == 1 and x.dtype == torch.bfloat16 and x.is_cuda and x.shape[0]:
             # compose.moe's: the routed sum (bf16 out of the experts) and the shared expert's added in fp32 and
             # rounded once, in one kernel (four in compose's)
+            if w13.shape[0] == gate_weight.shape[0] + 1:
+                # the shared expert fused (dsv4.shared_fused): the stacks' last slot, every token's last choice
+                weights, indices = common.moe_gate(x, gate_weight, gate_bias, topk, route_scale,
+                                                   shared_slot=gate_weight.shape[0])
+                return b.experts(x, weights, indices, w13, p13, w2, p2, limit, expected=x.shape[0])
             weights, indices = common.moe_gate(x, gate_weight, gate_bias, topk, route_scale)
             routed = b.experts(x, weights, indices, w13, p13, w2, p2, limit, expected=x.shape[0])
             return common.add_round(routed, b.shared_expert(x, sw13, ss13, sp13, sw2, ss2, sp2, limit))

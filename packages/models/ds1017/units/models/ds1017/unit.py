@@ -55,7 +55,7 @@ def fp8(name: str, out: int, into: int) -> list[WeightDecl]:
 
 
 def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, tp: int = 1,
-           host_engram: bool = False) -> list[WeightDecl]:
+           host_engram: bool = False, shared_fused: bool = False) -> list[WeightDecl]:
     """The backbone's parameters, by the checkpoint's names; the routed experts of a layer as
     ``ffn.experts.w13.weight`` ``[experts, 2 * inter, dim / 2]`` (``w1`` over ``w3``) and
     ``ffn.experts.w2.weight``, each with its ``packed`` scales.
@@ -70,6 +70,9 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, t
 
     With ``tp`` (every rank of them, ``dsv4.tp``) each backbone layer is split instead: a rank holds its
     heads' part of the attention and its slice of every expert (``DSConfig.tp_local``; ``TP_SPLIT``).
+
+    With ``shared_fused`` (``dsv4.shared_fused``, with ``tp``) each backbone layer's expert stacks have one slot
+    more, after the routed experts': the shared expert in MXFP4 (``load_weights`` fills it).
 
     With ``draft``, DSpark's draft layers too, by the checkpoint's names (``mtp.0.`` on): each as a
     window-only layer, every rank holding all of its experts (``models.ds1017.dspark``)."""
@@ -121,8 +124,9 @@ def params(cfg: DSConfig, ranks: int = 1, slots: int = 0, draft: bool = False, t
         for m, (n, k) in (("w13", (2 * einter, dim)), ("w2", (dim, einter))):
             # aiter's shuffle_scale takes the scales of a row in eights: w2's of a rank's part padded
             ks = -(-k // 256) * 256 if tp > 1 and i < backbone else k
-            out += [w(p + f"ffn.experts.{m}.weight", held, n, k // 2, fmt="u8"),
-                    w(p + f"ffn.experts.{m}.packed", held, *formats.packed_shape(n, ks), fmt="u8")]
+            slots_here = held + 1 if shared_fused and tp > 1 and i < backbone else held
+            out += [w(p + f"ffn.experts.{m}.weight", slots_here, n, k // 2, fmt="u8"),
+                    w(p + f"ffn.experts.{m}.packed", slots_here, *formats.packed_shape(n, ks), fmt="u8")]
         # The shared expert's w1 over its w3, as DeepInfer's shared_gate_up_proj (one GEMM).
         out += [*fp8(p + "ffn.shared_experts.w13", 2 * inter, dim), *fp8(p + "ffn.shared_experts.w2", dim, inter)]
         for which in ("attn", "ffn"):
@@ -198,7 +202,8 @@ class DeepseekV41ForCausalLM:
 
     def __init__(self, cfg: DSConfig, dtype: str, page_size: int, services: Mapping[str, Any],
                  *, symmetric_engram: bool = False, graph_idle: bool = False, draft: bool = False,
-                 spare: int = 0, tp: int = 1, host_engram: bool = False, kv_layout: str = "deepinfer") -> None:
+                 spare: int = 0, tp: int = 1, host_engram: bool = False, kv_layout: str = "deepinfer",
+                 shared_fused: bool = False) -> None:
         if dtype != "bf16":
             raise ValueError(f"model.dtype = {dtype!r}: DS 1017's activations are bf16 (its kernels quantize from it)")
         self.cfg, self._dtype = cfg, dtype
@@ -221,6 +226,11 @@ class DeepseekV41ForCausalLM:
         """``dsv4.tp``: 1, or every rank (each holds a part of every backbone layer, ``params``)."""
         if tp not in (1, self.ranks):
             raise ValueError(f"dsv4.tp = {tp}: 1, or every rank of the group (comm.size = {self.ranks})")
+        if shared_fused and tp == 1:
+            raise ValueError("dsv4.shared_fused needs dsv4.tp: the shared expert joins every rank's routed experts")
+        self.shared_fused = shared_fused
+        """``dsv4.shared_fused``: each backbone layer's shared expert in MXFP4 as its experts' last slot, every
+        token routed to it with weight 1 (SGLang's ``--enforce-shared-experts-fusion``; other values)."""
         ep, ep_rank = (self.ranks, self.rank) if tp == 1 else (1, 0)
         if cfg.n_routed_experts % ep:
             raise ValueError(f"comm.size = {self.ranks} does not divide the {cfg.n_routed_experts} routed experts")
@@ -241,7 +251,7 @@ class DeepseekV41ForCausalLM:
             raise ValueError(f"dsv4.slot_spare = {spare}: DSpark verifies {cfg.dspark_block_size + 1} tokens a row, "
                              f"which needs at least {cfg.dspark_block_size} spare entries in each slot ring")
         self._assembly = Assembly(["layers.ds1017@1"] * cfg.num_hidden_layers, states(cfg, page_size, spare, kv_layout),
-                                  params(cfg, self.ranks, slots, draft, tp, host_engram))
+                                  params(cfg, self.ranks, slots, draft, tp, host_engram, shared_fused))
         self.group = s["comm.group@1"]
         self._views: list[Any] = []
         self.hidden_at: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -437,6 +447,7 @@ class DeepseekV41ForCausalLM:
             params_dict["experts.placed"].copy_(torch.tensor(self.order, dtype=torch.int32).expand(
                 self.cfg.num_hidden_layers, -1))
             loaded.add("experts.placed")
+        self._fuse_shared(params_dict, stacked)
         for stack, seen in stacked.items():
             experts = params_dict[stack + ".weight"].shape[0]
             for matrix in (("w2",) if stack.endswith("w2") else ("w1", "w3")):
@@ -447,6 +458,37 @@ class DeepseekV41ForCausalLM:
                                      f"{stack.rsplit('.', 1)[0]}.{matrix}")
             loaded.update((stack + ".weight", stack + ".packed"))
         return loaded
+
+    def _fuse_shared(self, params_dict: Mapping[str, torch.Tensor], stacked: dict[str, set[tuple[int, str, str]]]
+                     ) -> None:
+        """``shared_fused``: each backbone layer's shared expert (as loaded, FP8 with 32 x 32 block scales) into its
+        stacks' last slot in MXFP4 (``formats.quantize_fp4`` of its values), its ``w1`` and ``w3`` where a routed
+        expert's go (``w3`` from the padded intermediate on)."""
+        if not self.shared_fused:
+            return
+        einter = self.cfg.expert_inter(self.tp)
+        for i in range(self.cfg.num_hidden_layers):
+            p = f"layers.{i}.ffn."
+            w13, w2 = p + "experts.w13", p + "experts.w2"
+            if w13 + ".weight" not in params_dict:
+                continue
+            slot = params_dict[w13 + ".weight"].shape[0] - 1
+            inter = params_dict[p + "shared_experts.w2.weight"].shape[1]
+            shared13 = formats.dequant_fp8(params_dict[p + "shared_experts.w13.weight"],
+                                           params_dict[p + "shared_experts.w13.scale"])
+            for rows, part, matrix in ((slice(0, inter), shared13[:inter], "w1"),
+                                       (slice(einter, einter + inter), shared13[inter:], "w3")):
+                data, scales = formats.quantize_fp4(part)
+                params_dict[w13 + ".weight"][slot, rows, :data.shape[1]].copy_(data)
+                packed = formats.pack_scales(scales)[:, :scales.shape[0]]
+                params_dict[w13 + ".packed"][slot, :packed.shape[0], rows].copy_(packed)
+                stacked.setdefault(w13, set()).update({(slot, matrix, "weight"), (slot, matrix, "scale")})
+            data, scales = formats.quantize_fp4(formats.dequant_fp8(params_dict[p + "shared_experts.w2.weight"],
+                                                                    params_dict[p + "shared_experts.w2.scale"]))
+            params_dict[w2 + ".weight"][slot, :, :data.shape[1]].copy_(data)
+            packed = formats.pack_scales(scales)[:, :scales.shape[0]]
+            params_dict[w2 + ".packed"][slot, :packed.shape[0], :].copy_(packed)
+            stacked.setdefault(w2, set()).update({(slot, "w2", "weight"), (slot, "w2", "scale")})
 
     def wants_weight(self, raw: str) -> bool:
         """Whether ``load_weights`` reads the checkpoint tensor ``raw``: the weight store does not read
@@ -675,7 +717,7 @@ class Unit:
                                             graph_idle=config["dsv4.graph_idle_experts"],
                                             draft=config["spec.algorithm"] == "dspark", spare=config["dsv4.slot_spare"],
                                             tp=config["dsv4.tp"], host_engram=host,
-                                            kv_layout=config["dsv4.kv_layout"])
+                                            kv_layout=config["dsv4.kv_layout"], shared_fused=config["dsv4.shared_fused"])
         ctx.effect(lambda: self.model.close, label="model caches and layer hooks")
         ctx.register("state.weights@1", self.model.load_weights, label="load_weights")
         self.model.start()

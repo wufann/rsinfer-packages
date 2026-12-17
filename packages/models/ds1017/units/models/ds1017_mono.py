@@ -181,15 +181,15 @@ class Mono:
                 k2 = K2Weights(woa=woa, woa_s=woa_s, wob=w["attn.wo_b.weight"].view(E4M3), wob_s=w["attn.wo_b.scale"],
                                sink=w["attn.attn_sink"].float().contiguous(), cos_sin=table)
                 k2.check(d)
-                w13, w2 = w["ffn.experts.w13.weight"], w["ffn.experts.w2.weight"]
-                experts = w13.shape[0]
+                experts = L.cfg.n_routed_experts  # a fused shared expert's slot after them is not the monokernel's
+                w13, w2 = w["ffn.experts.w13.weight"][:experts], w["ffn.experts.w2.weight"][:experts]
                 ffn = FFNWeights(
                     hc_ffn_fn=w["hc_ffn_fn"], hc_ffn_scale=w["hc_ffn_scale"], hc_ffn_base=w["hc_ffn_base"],
                     ffn_norm=w["ffn_norm.weight"], gate_w=w["ffn.gate.bf16"], bias=w["ffn.gate.bias"].float(),
                     w13=w13.view(torch.float4_e2m1fn_x2),
-                    w13_s=w["ffn.experts.w13.packed"].view(experts * w13.shape[1], -1),
+                    w13_s=w["ffn.experts.w13.packed"][:experts].reshape(experts * w13.shape[1], -1),
                     w2=w2.view(torch.float4_e2m1fn_x2),
-                    w2_s=w["ffn.experts.w2.packed"].view(experts * w2.shape[1], -1),
+                    w2_s=w["ffn.experts.w2.packed"][:experts].reshape(experts * w2.shape[1], -1),
                     sgu=self.row_major(w["ffn.shared_experts.w13.weight"]).view(E4M3),
                     sgu_s=w["ffn.shared_experts.w13.scale"],
                     sw2=self.row_major(w["ffn.shared_experts.w2.weight"]).view(E4M3), sw2_s=w["ffn.shared_experts.w2.scale"])

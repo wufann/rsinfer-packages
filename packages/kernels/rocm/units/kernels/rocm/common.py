@@ -336,11 +336,13 @@ def engram_gate(x: torch.Tensor, kv: torch.Tensor, q_weight: torch.Tensor, k_wei
 
 @triton.jit
 def _gate_topk_kernel(scores_ptr, bias_ptr, w_ptr, i_ptr, n, route_scale, stride_s, TOPK: tl.constexpr,
-                      N: tl.constexpr, LOGITS: tl.constexpr):
+                      N: tl.constexpr, LOGITS: tl.constexpr, SHARED: tl.constexpr = -1,
+                      WIDTH: tl.constexpr = 0):
     """One program a token: the ``TOPK`` largest ``scores + bias``, ties to the lower index (as a stable
     descending sort), in that order; their scores normalized to sum 1 (plus 1e-20) times ``route_scale``.
     ``LOGITS``: ``scores_ptr`` holds the logits, and the scores are ``sqrt(softplus(logits))`` (torch's
-    ``softplus``: the logit itself above 20)."""
+    ``softplus``: the logit itself above 20). ``SHARED`` (at least 0): a last choice of that slot, weight 1
+    (a shared expert among the routed ones). ``WIDTH``: a row's choices (``TOPK``, or one more)."""
     t = tl.program_id(0)
     e = tl.arange(0, N)
     inside = e < n
@@ -353,7 +355,7 @@ def _gate_topk_kernel(scores_ptr, bias_ptr, w_ptr, i_ptr, n, route_scale, stride
     for i in tl.static_range(TOPK):  # pyright: ignore[reportGeneralTypeIssues]
         best = tl.max(key, axis=0)
         at = tl.min(tl.where(key == best, e, N), axis=0)
-        tl.store(i_ptr + t * TOPK + i, at.to(tl.int64))  # pyright: ignore[reportAttributeAccessIssue]
+        tl.store(i_ptr + t * WIDTH + i, at.to(tl.int64))  # pyright: ignore[reportAttributeAccessIssue]
         picked = tl.where(e == at, i + 1, picked)
         key = tl.where(e == at, float("-inf"), key)
     total = tl.sum(tl.where(picked > 0, score, 0.0), axis=0)
@@ -361,7 +363,10 @@ def _gate_topk_kernel(scores_ptr, bias_ptr, w_ptr, i_ptr, n, route_scale, stride
         w = tl.sum(tl.where(picked == i + 1, score, 0.0), axis=0)
         if TOPK > 1:
             w = w / (total + 1e-20)  # pyright: ignore[reportOperatorIssue]
-        tl.store(w_ptr + t * TOPK + i, w * route_scale)
+        tl.store(w_ptr + t * WIDTH + i, w * route_scale)
+    if SHARED >= 0:
+        tl.store(i_ptr + t * WIDTH + TOPK, tl.full((), SHARED, tl.int64))
+        tl.store(w_ptr + t * WIDTH + TOPK, tl.full((), 1.0, tl.float32))
 
 
 @triton.jit
@@ -383,9 +388,10 @@ def add_round(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: int, route_scale: float
-             ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The reference's gate, the experts tied at the ``topk``-th place taken by ``top``."""
+def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: int, route_scale: float,
+             shared_slot: int = -1) -> tuple[torch.Tensor, torch.Tensor]:
+    """The reference's gate, the experts tied at the ``topk``-th place taken by ``top``. ``shared_slot``: a last
+    choice of that slot with weight 1 (a shared expert among the routed ones)."""
     if x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
         # bf16 x bf16 products are exact in fp32: the fp32 GEMM's sums, without an fp32 copy of the weight
         logits = torch.mm(x.reshape(-1, x.shape[-1]), weight.t(), out_dtype=torch.float32)
@@ -395,13 +401,17 @@ def moe_gate(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, topk: in
     if 0 < tokens and n <= 1024 and topk <= 16 and bias.dtype == torch.float32:
         # The scores, the choice, the gather and the normalization in one kernel (softplus, sqrt, a sort and four
         # torch calls)
-        weights = torch.empty((tokens, topk), dtype=torch.float32, device=x.device)
-        indices = torch.empty((tokens, topk), dtype=torch.int64, device=x.device)
+        width = topk + (shared_slot >= 0)
+        weights = torch.empty((tokens, width), dtype=torch.float32, device=x.device)
+        indices = torch.empty((tokens, width), dtype=torch.int64, device=x.device)
         _gate_topk_kernel[(tokens,)](logits, bias.contiguous(), weights, indices, n, float(route_scale),
                                      logits.stride(0), TOPK=topk,  # pyright: ignore[reportArgumentType]
                                      N=triton.next_power_of_2(n), LOGITS=True,  # pyright: ignore[reportArgumentType]
+                                     SHARED=shared_slot, WIDTH=width,  # pyright: ignore[reportArgumentType]
                                      enable_fp_fusion=False)  # torch's softplus to the bit: no fused multiply-adds
         return weights, indices
+    if shared_slot >= 0:
+        raise ValueError("a shared slot needs the gate's kernel (bf16 rows, at most 1024 experts, 16 a token)")
     scores = F.softplus(logits).sqrt()
     indices = top(scores + bias, topk)
     weights = scores.gather(1, indices)

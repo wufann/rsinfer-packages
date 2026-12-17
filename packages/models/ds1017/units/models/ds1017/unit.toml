@@ -17,5 +17,6 @@ config = ["model.path", "model.hf_config", "model.dtype", "state.kv.page_size", 
           "dsv4.engram_placement", "dsv4.kv_layout"]
 
 [config]
+"dsv4.shared_fused" = { type = "bool", default = false, binding = "startup", doc = "With dsv4.tp: each backbone layer's shared expert quantized to MXFP4 at load as its routed experts' last slot, every token routed to it with weight 1, one MoE launch for both (SGLang's --enforce-shared-experts-fusion; the shared expert's values change from FP8 to FP4)." }
 "dsv4.graph_idle_experts" = { type = "bool", default = false, binding = "startup", doc = "Replay graph-captured EP expert participation on ranks with no local rows." }
 "deepinfer.nvlink_engram" = { type = "bool", default = true, binding = "startup", doc = "Place distributed Engram shards in NVLink symmetric memory with Triton direct gather when all ranks share an NVLink domain, falling back to deep_ep.EngramBuffer otherwise" }

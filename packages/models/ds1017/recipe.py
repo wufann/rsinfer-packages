@@ -50,6 +50,9 @@ def add_arguments(group: argparse._ArgumentGroup) -> None:
     group.add_argument("--mono", action="store_true",
                        help="dsv4.mono: decode steps on the AMD monokernel (with --tp 2 or 4 and --ds-backend aiter or flydsl; "
                        "implies --kv-layout v4)")
+    group.add_argument("--shared-fused", action="store_true",
+                       help="dsv4.shared_fused: with --tp, each layer's shared expert in MXFP4 among its routed experts, one "
+                       "MoE launch for both (SGLang's --enforce-shared-experts-fusion; its values change from FP8 to FP4)")
     group.add_argument("--kv-layout", default="deepinfer", choices=("deepinfer", "v4"),
                        help="dsv4.kv_layout: the window's and compressed latents' records (v4: SGLang's fp8_ds_mla, which "
                        "the AMD monokernel reads)")
@@ -120,6 +123,7 @@ def config(args: argparse.Namespace, cfg: dict[str, Any], model: Path) -> dict[s
     return {"alloc.states": msgspec.json.decode(msgspec.json.encode(decls)), "model.dtype": "bf16",
             "dsv4.backend": args.ds_backend, "state.swa.cuda_copy": args.ds_backend == "deepinfer",
             "dsv4.slot_spare": spare, "dsv4.tp": tp, "dsv4.kv_layout": layout, "dsv4.mono": mono,
+            "dsv4.shared_fused": bool(getattr(args, "shared_fused", False)) and tp > 1,
             **({"dsv4.yoco_paged_consumer": False} if layout == "v4" else {}), **({"sched.domains": 1} if tp > 1 else {}),
             "frontend.add_bos": bos, **comm,
             "dsv4.yoco_mode": ("mask" if mask else "compact") if clip else "off",
